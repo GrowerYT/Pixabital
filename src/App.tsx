@@ -97,7 +97,10 @@ import {
   getActivePrivateServer,
   getConnectionMode,
   getCustomServerUrl,
+  getEffectiveServerBaseUrl,
+  getResolvedServerOrigin,
   getStoredAuthToken,
+  isPackagedWebViewOrigin,
   savePrivateServerHistory,
   setActivePrivateServer,
   setConnectionMode,
@@ -2407,6 +2410,16 @@ export default function App() {
       setAuthSubmitting(true);
       setErrorMessage(null);
       setHubPrepRecovery(null);
+      const describeUnreachableHost = () => {
+        const effectiveHost = getEffectiveServerBaseUrl();
+        if (isPackagedWebViewOrigin() && !effectiveHost) {
+          return 'This APK needs a live server Host URL to connect online. Tap "Host URL" above to enter your deployed server URL, or switch to "Offline" to play on this device.';
+        }
+        return effectiveHost
+          ? `Unable to reach server host (${effectiveHost}). Verify the Host URL or switch to Offline mode.`
+          : 'Unable to reach online server. Check your connection or switch to Offline mode.';
+      };
+
       try {
         const res = await apiFetch('/api/auth/login', {
           method: 'POST',
@@ -2418,8 +2431,20 @@ export default function App() {
             ...(privateAccess?.inviteCode ? { inviteCode: privateAccess.inviteCode } : {}),
           }),
         });
-        const data = await res.json();
-        if (!res.ok || !data.ok) {
+        const data = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          message?: string;
+          token?: string;
+          user?: AuthUserProfile;
+          serverInfo?: ServerIdentityInfo;
+          gameConfig?: GameConfig;
+        } | null;
+        if (!data) {
+          setErrorMessage(describeUnreachableHost());
+          controller?.markAuthFailed(runId, performance.now());
+          return;
+        }
+        if (!res.ok || !data.ok || !data.token || !data.user) {
           setErrorMessage(data.message ?? 'Login failed.');
           controller?.markAuthFailed(runId, performance.now());
           return;
@@ -2442,17 +2467,15 @@ export default function App() {
         await finishAuthSuccess(
           data.token,
           { ...data.user, serverInfo: resolvedServerInfo ?? undefined },
-          data.gameConfig,
+          data.gameConfig ?? gameConfig,
           runId
         );
       } catch {
-        setErrorMessage(
-          'Unable to reach online server. Check your connection or switch to Offline Local Host.'
-        );
+        setErrorMessage(describeUnreachableHost());
         controller?.markAuthFailed(runId, performance.now());
       }
     },
-    [finishAuthSuccess, handleSelectPrivateServer, startAuthCinematicLaunch]
+    [finishAuthSuccess, gameConfig, handleSelectPrivateServer, startAuthCinematicLaunch]
   );
 
   const handleRegister = useCallback(
@@ -2483,8 +2506,25 @@ export default function App() {
             ...(privateAccess?.inviteCode ? { inviteCode: privateAccess.inviteCode } : {}),
           }),
         });
-        const data = await res.json();
-        if (!res.ok || !data.ok) {
+        const data = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          message?: string;
+          token?: string;
+          user?: AuthUserProfile;
+          serverInfo?: ServerIdentityInfo;
+          gameConfig?: GameConfig;
+        } | null;
+        if (!data) {
+          const effectiveHost = getEffectiveServerBaseUrl();
+          setErrorMessage(
+            isPackagedWebViewOrigin() && !effectiveHost
+              ? 'This APK needs a live server Host URL to register online. Tap "Host URL" above or switch to "Offline" mode.'
+              : 'Unable to reach online server. Check Host URL or switch to Offline mode.'
+          );
+          controller?.markAuthFailed(runId, performance.now());
+          return;
+        }
+        if (!res.ok || !data.ok || !data.token || !data.user) {
           setErrorMessage(data.message ?? 'Registration failed.');
           controller?.markAuthFailed(runId, performance.now());
           return;
@@ -2507,17 +2547,20 @@ export default function App() {
         await finishAuthSuccess(
           data.token,
           { ...data.user, serverInfo: resolvedServerInfo ?? undefined },
-          data.gameConfig,
+          data.gameConfig ?? gameConfig,
           runId
         );
       } catch {
+        const effectiveHost = getEffectiveServerBaseUrl();
         setErrorMessage(
-          'Unable to reach online server. Check your connection or switch to Offline Local Host.'
+          isPackagedWebViewOrigin() && !effectiveHost
+            ? 'This APK needs a live server Host URL to register online. Tap "Host URL" above or switch to "Offline" mode.'
+            : 'Unable to reach online server. Check Host URL or switch to Offline mode.'
         );
         controller?.markAuthFailed(runId, performance.now());
       }
     },
-    [finishAuthSuccess, handleSelectPrivateServer, startAuthCinematicLaunch]
+    [finishAuthSuccess, gameConfig, handleSelectPrivateServer, startAuthCinematicLaunch]
   );
 
   const handleHostPrivateServer = useCallback(
@@ -2576,25 +2619,55 @@ export default function App() {
   const [serverSupabaseOAuthReady, setServerSupabaseOAuthReady] = useState<boolean>(() =>
     isSupabaseBrowserAuthConfigured()
   );
+  const [onlineHostStatus, setOnlineHostStatus] = useState<'checking' | 'online' | 'unreachable'>(
+    'checking'
+  );
+  const [pendingOAuthUrl, setPendingOAuthUrl] = useState<string | null>(null);
   const activeOAuthCleanupRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
-    if (connectionMode !== 'official') return;
+    if (connectionMode === 'offline_local') {
+      setOnlineHostStatus('online');
+      return;
+    }
+    if (isPackagedWebViewOrigin() && !getEffectiveServerBaseUrl()) {
+      setOnlineHostStatus('unreachable');
+      setServerSupabaseOAuthReady(false);
+      return;
+    }
     let cancelled = false;
+    setOnlineHostStatus('checking');
     void apiFetch('/api/health')
-      .then((res) => (res.ok ? res.json() : null))
+      .then(async (res) => {
+        if (!res.ok) return null;
+        const data = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          supabaseAuthConfigured?: boolean;
+        } | null;
+        return data && data.ok === true ? data : null;
+      })
       .then((data) => {
-        if (!cancelled && data && typeof data.supabaseAuthConfigured === 'boolean') {
-          setServerSupabaseOAuthReady(data.supabaseAuthConfigured);
+        if (cancelled) return;
+        if (data) {
+          setOnlineHostStatus('online');
+          if (typeof data.supabaseAuthConfigured === 'boolean') {
+            setServerSupabaseOAuthReady(data.supabaseAuthConfigured);
+          }
+        } else {
+          setOnlineHostStatus('unreachable');
+          setServerSupabaseOAuthReady(false);
         }
       })
       .catch(() => {
-        // ignore transient health probe failure
+        if (!cancelled) {
+          setOnlineHostStatus('unreachable');
+          setServerSupabaseOAuthReady(false);
+        }
       });
     return () => {
       cancelled = true;
     };
-  }, [connectionMode]);
+  }, [connectionMode, customServerUrl]);
 
   useEffect(() => {
     return () => {
@@ -2607,8 +2680,19 @@ export default function App() {
     async (provider: 'google' = 'google') => {
       soundEngine.uiClick();
       setErrorMessage(null);
+      setPendingOAuthUrl(null);
       if (getConnectionMode() !== 'official') {
         setErrorMessage('Supabase OAuth sign-in is only supported on the Official Server.');
+        return;
+      }
+
+      const packagedApk = isPackagedWebViewOrigin();
+      const effectiveHost = getEffectiveServerBaseUrl();
+      if (packagedApk && !effectiveHost) {
+        setOnlineHostStatus('unreachable');
+        setErrorMessage(
+          'This APK needs a live Official Server Host URL before signing in with Supabase OAuth. Tap "Host URL" above to enter your deployed server URL, or switch to "Offline" mode.'
+        );
         return;
       }
 
@@ -2639,13 +2723,25 @@ export default function App() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ provider }),
         });
-        const startData = (await startRes.json().catch(() => ({}))) as {
+        const startData = (await startRes.json().catch(() => null)) as {
           ok?: boolean;
           message?: string;
           attemptId?: string;
           pollSecret?: string;
           authorizeUrl?: string;
-        };
+        } | null;
+
+        if (!startData) {
+          if (popup && !popup.closed) popup.close();
+          setOnlineHostStatus('unreachable');
+          setErrorMessage(
+            effectiveHost
+              ? `Cannot reach Official Server host (${effectiveHost}). Check "Host URL" above or switch to "Offline" mode.`
+              : 'Cannot reach Official Server backend on this device. Tap "Host URL" above to enter your deployed server URL, or switch to "Offline" mode.'
+          );
+          setAuthSubmitting(false);
+          return;
+        }
 
         if (!startRes.ok || !startData.ok || !startData.authorizeUrl || !startData.attemptId || !startData.pollSecret) {
           if (popup && !popup.closed) popup.close();
@@ -2659,13 +2755,21 @@ export default function App() {
 
         const { attemptId, pollSecret, authorizeUrl } = startData;
 
-        if (!popup || popup.closed) {
-          // If popups are blocked outside an iframe, fall back to a top-level redirect cleanly.
-          if (!isRunningInIframe()) {
-            savePendingSupabaseOAuthAttempt(attemptId, pollSecret);
-            window.location.assign(authorizeUrl);
-            return;
-          }
+        let popupOpened = Boolean(popup && !popup.closed);
+        if (popupOpened && popup) {
+          popup.location.replace(authorizeUrl);
+        } else if (!packagedApk && !isRunningInIframe()) {
+          // Standard web browser outside iframe: clean full-page OAuth redirect fallback.
+          savePendingSupabaseOAuthAttempt(attemptId, pollSecret);
+          window.location.assign(authorizeUrl);
+          return;
+        } else if (packagedApk) {
+          // Packaged Android WebView: attempt opening external browser tab and keep
+          // server-bridged claim polling active plus an explicit fallback link.
+          const externalWin = window.open(authorizeUrl, '_blank', 'noopener');
+          popupOpened = Boolean(externalWin);
+          setPendingOAuthUrl(authorizeUrl);
+        } else {
           setErrorMessage(
             'Popup was blocked by your browser. Please allow popups for this site and click Supabase OAuth again.'
           );
@@ -2673,11 +2777,11 @@ export default function App() {
           return;
         }
 
-        popup.location.replace(authorizeUrl);
-        // Release submitting lock immediately once popup opens so users are never trapped
+        // Release submitting lock immediately once popup/browser handoff starts so users are never trapped
         // if they close the Google popup under strict Cross-Origin-Opener-Policy.
         setAuthSubmitting(false);
 
+        const expectedServerOrigin = getResolvedServerOrigin();
         let settled = false;
         let claiming = false;
         let pollTimer: number | null = null;
@@ -2689,6 +2793,7 @@ export default function App() {
           if (timeoutTimer !== null) window.clearTimeout(timeoutTimer);
           pollTimer = null;
           timeoutTimer = null;
+          setPendingOAuthUrl(null);
           if (activeOAuthCleanupRef.current === cleanup) {
             activeOAuthCleanupRef.current = null;
           }
@@ -2751,7 +2856,10 @@ export default function App() {
         };
 
         const onMessage = (event: MessageEvent) => {
-          if (event.origin !== window.location.origin) return;
+          const originAllowed =
+            event.origin === window.location.origin ||
+            (Boolean(expectedServerOrigin) && event.origin === expectedServerOrigin);
+          if (!originAllowed) return;
           const payload = event.data as {
             type?: string;
             ok?: boolean;
@@ -2775,7 +2883,13 @@ export default function App() {
           cleanup();
         }, 5 * 60 * 1000);
       } catch {
-        setErrorMessage('Could not reach the Official Server to start Supabase OAuth.');
+        if (popup && !popup.closed) popup.close();
+        setOnlineHostStatus('unreachable');
+        setErrorMessage(
+          effectiveHost
+            ? `Could not reach Official Server host (${effectiveHost}). Verify the Host URL or switch to Offline mode.`
+            : 'Could not reach the Official Server. Tap "Host URL" above to enter your deployed server URL, or switch to "Offline" mode.'
+        );
         setAuthSubmitting(false);
       }
     },
@@ -3032,6 +3146,10 @@ export default function App() {
             onHostPrivateServer={handleHostPrivateServer}
             onSupabaseOAuth={handleSupabaseOAuth}
             supabaseOAuthReady={serverSupabaseOAuthReady || isSupabaseBrowserAuthConfigured()}
+            onlineHostStatus={onlineHostStatus}
+            isPackagedApp={isPackagedWebViewOrigin()}
+            effectiveServerUrl={getEffectiveServerBaseUrl()}
+            pendingOAuthUrl={pendingOAuthUrl}
             errorMessage={errorMessage}
             submitting={authSubmitting}
           />

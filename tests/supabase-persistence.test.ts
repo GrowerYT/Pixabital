@@ -12,6 +12,7 @@ import {
   isValidPostgresConnectionString,
   normalizePostgresConnectionString,
 } from '../src/db/index.ts';
+import { normalizeServerUrl } from '../src/lib/connectionMode.ts';
 import { isSupabaseAdminConfigured } from '../src/lib/supabaseAdmin.ts';
 
 function makeTempDir(prefix: string): string {
@@ -376,5 +377,96 @@ test('Browser Supabase client exposes zero secret keys and legacy Firebase files
       false,
       `Legacy file still exists: ${removedFile}`
     );
+  }
+});
+
+test('APK WebView CORS allowlist, OAuth callback host precedence, and safe URL normalization', async () => {
+  // 1. Safe URL normalization (blocks dangerous schemes, defaults remote domains to HTTPS, LAN/localhost to HTTP)
+  assert.equal(normalizeServerUrl('javascript:alert(1)'), '');
+  assert.equal(normalizeServerUrl('data:text/html,<h1>x</h1>'), '');
+  assert.equal(normalizeServerUrl('file:///android_asset/index.html'), '');
+  assert.equal(normalizeServerUrl('pixabyte.example.run.app/some/path'), 'https://pixabyte.example.run.app');
+  assert.equal(normalizeServerUrl('https://pixabyte.example.run.app///'), 'https://pixabyte.example.run.app');
+  assert.equal(normalizeServerUrl('localhost:3000'), 'http://localhost:3000');
+  assert.equal(normalizeServerUrl('192.168.1.42:3000'), 'http://192.168.1.42:3000');
+
+  // 2. Express server CORS allowlist & OAuth callback host isolation
+  const dir = makeTempDir('pxr-apk-cors-');
+  const ctx = await createPixaByteServer({ disableVite: true, rootDataDir: dir });
+  await new Promise<void>((resolve) => {
+    ctx.server.listen(0, '127.0.0.1', () => resolve());
+  });
+  const addr = ctx.server.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  const prevUrl = process.env.SUPABASE_URL;
+  const prevSecret = process.env.SUPABASE_SECRET_KEY;
+  const prevAppUrl = process.env.APP_URL;
+  process.env.SUPABASE_URL = 'https://example.supabase.co';
+  process.env.SUPABASE_SECRET_KEY = 'sb_secret_unit_test_only';
+  delete process.env.APP_URL;
+
+  try {
+    // Android WebViewAssetLoader / APK Mint preflight succeeds with exact reflected origin (no wildcard)
+    const preflightRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'OPTIONS',
+      headers: { Origin: 'https://appassets.androidplatform.net' },
+    });
+    assert.equal(preflightRes.status, 204);
+    assert.equal(
+      preflightRes.headers.get('access-control-allow-origin'),
+      'https://appassets.androidplatform.net'
+    );
+    assert.equal(preflightRes.headers.get('access-control-allow-credentials'), null);
+    assert.ok(
+      (preflightRes.headers.get('access-control-allow-headers') || '').includes('Authorization')
+    );
+
+    // Capacitor & opaque null origins are permitted without wildcard or credentials
+    const capRes = await fetch(`${baseUrl}/api/health`, {
+      headers: { Origin: 'capacitor://localhost' },
+    });
+    assert.equal(capRes.status, 200);
+    assert.equal(capRes.headers.get('access-control-allow-origin'), 'capacitor://localhost');
+
+    const nullOriginRes = await fetch(`${baseUrl}/api/health`, {
+      headers: { Origin: 'null' },
+    });
+    assert.equal(nullOriginRes.status, 200);
+    assert.equal(nullOriginRes.headers.get('access-control-allow-origin'), 'null');
+
+    // Untrusted external web origin is NOT reflected
+    const untrustedRes = await fetch(`${baseUrl}/api/health`, {
+      headers: { Origin: 'https://untrusted.example.com' },
+    });
+    assert.equal(untrustedRes.status, 200);
+    assert.equal(untrustedRes.headers.get('access-control-allow-origin'), null);
+
+    // OAuth callback URL must point to backend server host, NEVER the APK WebView Origin
+    const oauthStartRes = await fetch(`${baseUrl}/api/auth/supabase/start`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://appassets.androidplatform.net',
+      },
+      body: JSON.stringify({ provider: 'google' }),
+    });
+    assert.equal(oauthStartRes.status, 200);
+    const oauthStart = (await oauthStartRes.json()) as {
+      ok: boolean;
+      callbackUrl: string;
+    };
+    assert.equal(oauthStart.ok, true);
+    assert.equal(oauthStart.callbackUrl, `http://127.0.0.1:${port}/auth/supabase-callback`);
+  } finally {
+    if (prevUrl === undefined) delete process.env.SUPABASE_URL;
+    else process.env.SUPABASE_URL = prevUrl;
+    if (prevSecret === undefined) delete process.env.SUPABASE_SECRET_KEY;
+    else process.env.SUPABASE_SECRET_KEY = prevSecret;
+    if (prevAppUrl === undefined) delete process.env.APP_URL;
+    else process.env.APP_URL = prevAppUrl;
+    await ctx.close();
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

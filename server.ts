@@ -32,6 +32,76 @@ export async function createPixaByteServer(options?: {
 }) {
   const app = express();
   app.set('trust proxy', 1);
+
+  const extraCorsOrigins = new Set(
+    (process.env.ALLOWED_CORS_ORIGINS || '')
+      .split(',')
+      .map((s) => s.trim().replace(/\/+$/, ''))
+      .filter((s) => /^https?:\/\/.+$/i.test(s))
+  );
+
+  function resolveAllowedCorsOrigin(req: express.Request): string | null {
+    const rawOrigin = (req.header('origin') || '').trim();
+    if (!rawOrigin) return null;
+
+    // Allow opaque 'null' origin from Android file:// WebViews (Bearer auth only, never credentials/cookies)
+    if (rawOrigin === 'null') {
+      return 'null';
+    }
+
+    const normalized = rawOrigin.replace(/\/+$/, '');
+    if (extraCorsOrigins.has(normalized)) {
+      return normalized;
+    }
+
+    // Same-origin against APP_URL or current request host
+    const envAppUrl = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+    if (envAppUrl && envAppUrl !== 'MY_APP_URL') {
+      try {
+        if (new URL(envAppUrl).origin === normalized) return normalized;
+      } catch {
+        // ignore invalid APP_URL
+      }
+    }
+    const reqHost = (req.get('host') || '').trim();
+    if (reqHost) {
+      if (normalized === `https://${reqHost}` || normalized === `http://${reqHost}`) {
+        return normalized;
+      }
+    }
+
+    // Explicit packaged native WebView origins (APK Mint / Android WebViewAssetLoader / Capacitor / Ionic / Cordova / local WebView server)
+    if (
+      normalized === 'https://appassets.androidplatform.net' ||
+      normalized === 'http://appassets.androidplatform.net' ||
+      normalized === 'capacitor://localhost' ||
+      normalized === 'ionic://localhost' ||
+      normalized === 'app://localhost' ||
+      normalized === 'file://' ||
+      /^https?:\/\/(localhost|127\.0\.0\.1)(:\d{1,5})?$/i.test(normalized)
+    ) {
+      return normalized;
+    }
+
+    return null;
+  }
+
+  app.use((req, res, next) => {
+    const allowedOrigin = resolveAllowedCorsOrigin(req);
+    if (allowedOrigin) {
+      res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Server-Id');
+      res.setHeader('Access-Control-Max-Age', '600');
+    }
+    if (req.method === 'OPTIONS' && req.path.startsWith('/api/')) {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
   app.use(express.json({ limit: '2mb' }));
   app.use(express.text({ type: 'text/plain', limit: '64kb' }));
 
@@ -651,10 +721,9 @@ export async function createPixaByteServer(options?: {
     if (envAppUrl && envAppUrl !== 'MY_APP_URL' && /^https?:\/\/.+/i.test(envAppUrl)) {
       return envAppUrl;
     }
-    const originHeader = (req.header('origin') || '').trim().replace(/\/+$/, '');
-    if (originHeader && /^https?:\/\/.+/i.test(originHeader)) {
-      return originHeader;
-    }
+    // Always prefer the backend server's own host over client Origin headers
+    // so packaged APK WebViews (e.g. https://appassets.androidplatform.net or null)
+    // never redirect Supabase OAuth callbacks back to a static WebView origin.
     const host = (req.get('host') || `localhost:${PORT}`).trim();
     const proto = req.protocol || 'http';
     return `${proto}://${host}`;

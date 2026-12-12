@@ -49,20 +49,91 @@ export function registerLocalApiHandler(handler: LocalApiHandler): void {
   localApiHandler = handler;
 }
 
-export function isWebViewFileOrigin(): boolean {
+export function isPackagedWebViewOrigin(): boolean {
   if (typeof window === 'undefined') return false;
   const proto = window.location.protocol;
-  return proto === 'file:' || proto === 'capacitor:' || proto === 'ionic:' || proto === 'app:';
+  const host = (window.location.hostname || '').toLowerCase();
+  if (
+    proto === 'file:' ||
+    proto === 'capacitor:' ||
+    proto === 'ionic:' ||
+    proto === 'app:' ||
+    proto === 'content:'
+  ) {
+    return true;
+  }
+  if (host === 'appassets.androidplatform.net') {
+    return true;
+  }
+  return false;
+}
+
+export function isWebViewFileOrigin(): boolean {
+  return isPackagedWebViewOrigin();
+}
+
+function isLocalOrLanHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  return (
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    host === '::1' ||
+    host === '[::1]' ||
+    host.startsWith('192.168.') ||
+    host.startsWith('10.') ||
+    /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
+  );
 }
 
 export function normalizeServerUrl(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return '';
+  // Reject explicit non-HTTP(S) schemes such as javascript:, data:, file:, ftp://
+  if (/^(javascript|data|vbscript|file|blob|about|mailto|tel):/i.test(trimmed)) {
+    return '';
+  }
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed) && !/^https?:\/\//i.test(trimmed)) {
+    return '';
+  }
   let candidate = trimmed;
   if (!/^https?:\/\//i.test(candidate)) {
-    candidate = `http://${candidate}`;
+    const bareHost = candidate.split('/')[0].split(':')[0];
+    const defaultProto = isLocalOrLanHost(bareHost) ? 'http://' : 'https://';
+    candidate = `${defaultProto}${candidate}`;
   }
-  return candidate.replace(/\/+$/, '');
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return '';
+    }
+    return parsed.origin.replace(/\/+$/, '');
+  } catch {
+    return '';
+  }
+}
+
+export function getDefaultOfficialServerUrl(): string {
+  try {
+    const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env ?? {};
+    const raw = String(env.VITE_OFFICIAL_SERVER_URL ?? '').trim();
+    if (!raw || raw === 'MY_OFFICIAL_SERVER_URL') return '';
+    return normalizeServerUrl(raw);
+  } catch {
+    return '';
+  }
+}
+
+export function getEffectiveServerBaseUrl(): string {
+  return getCustomServerUrl() || getDefaultOfficialServerUrl();
+}
+
+export function getResolvedServerOrigin(): string {
+  const effective = getEffectiveServerBaseUrl();
+  if (effective) return effective;
+  if (typeof window !== 'undefined' && window.location.origin && window.location.origin !== 'null') {
+    return window.location.origin;
+  }
+  return '';
 }
 
 export function getConnectionMode(): ConnectionMode {
@@ -79,7 +150,7 @@ export function getConnectionMode(): ConnectionMode {
   } catch {
     // ignore
   }
-  if (isWebViewFileOrigin()) {
+  if (isPackagedWebViewOrigin() && !getEffectiveServerBaseUrl()) {
     return 'offline_local';
   }
   return 'official';
@@ -282,19 +353,19 @@ export function extractJoinCodeFromLocation(): string {
 export function resolveApiUrl(path: string): string {
   if (/^https?:\/\//i.test(path)) return path;
   const normalizedPath = path.startsWith('/') ? path : `/${path}`;
-  const custom = getCustomServerUrl();
-  if (custom) {
-    return `${custom}${normalizedPath}`;
+  const base = getEffectiveServerBaseUrl();
+  if (base) {
+    return `${base}${normalizedPath}`;
   }
   return normalizedPath;
 }
 
 export function resolveWsUrl(): string {
   let baseUrl: string;
-  const custom = getCustomServerUrl();
-  if (custom) {
+  const base = getEffectiveServerBaseUrl();
+  if (base) {
     try {
-      const parsed = new URL(custom);
+      const parsed = new URL(base);
       const wsProto = parsed.protocol === 'https:' ? 'wss:' : 'ws:';
       baseUrl = `${wsProto}//${parsed.host}/ws`;
     } catch {

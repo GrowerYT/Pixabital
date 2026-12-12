@@ -73,6 +73,10 @@ interface TitleScreenProps {
   onHostPrivateServer: (payload: HostPrivateServerPayload) => Promise<void>;
   onSupabaseOAuth?: (provider: 'google') => Promise<void>;
   supabaseOAuthReady?: boolean;
+  onlineHostStatus?: 'checking' | 'online' | 'unreachable';
+  isPackagedApp?: boolean;
+  effectiveServerUrl?: string;
+  pendingOAuthUrl?: string | null;
   errorMessage: string | null;
   submitting: boolean;
 }
@@ -94,6 +98,10 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
   onHostPrivateServer,
   onSupabaseOAuth,
   supabaseOAuthReady = false,
+  onlineHostStatus = 'online',
+  isPackagedApp = false,
+  effectiveServerUrl = '',
+  pendingOAuthUrl = null,
   errorMessage,
   submitting,
 }) => {
@@ -145,6 +153,12 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
   useEffect(() => {
     setEndpointDraft(customServerUrl);
   }, [customServerUrl]);
+
+  useEffect(() => {
+    if (!isOfflineLocal && onlineHostStatus === 'unreachable') {
+      setShowEndpointInput(true);
+    }
+  }, [isOfflineLocal, onlineHostStatus]);
 
   useEffect(() => {
     if (isOfflineLocal && localHostSummary && localHostSummary.accountCount === 0) {
@@ -632,7 +646,10 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
 
           {/* Optional Custom Server URL (Official / Private Modes) */}
           {!isOfflineLocal && showEndpointInput && (
-            <div className="rounded-[8px] border border-[#38bdf8]/30 bg-[#08152c]/85 p-2 flex flex-col gap-1.5">
+            <div
+              data-testid="custom-host-url-panel"
+              className="rounded-[8px] border border-[#38bdf8]/30 bg-[#08152c]/85 p-2 flex flex-col gap-1.5"
+            >
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[10px] font-semibold uppercase tracking-wider text-[#93c5fd]">
                   Remote / LAN Server Host URL
@@ -656,17 +673,35 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                   type="text"
                   value={endpointDraft}
                   onChange={(e) => setEndpointDraft(e.target.value)}
-                  placeholder="https://your-server.example.com"
+                  data-testid="custom-host-url-input"
+                  placeholder="https://your-server.run.app"
                   className="alteria-input flex-1 px-2.5 py-1 text-xs font-semibold"
                 />
                 <button
                   type="button"
                   onClick={handleSaveEndpoint}
+                  data-testid="custom-host-url-save-btn"
                   className="px-2.5 py-1 rounded-[7px] border border-[#38bdf8]/60 bg-[#0369a1]/60 text-[11px] font-semibold text-[#f0f9ff] hover:bg-[#0284c7]/75 cursor-pointer"
                 >
                   Save
                 </button>
               </div>
+              {onlineHostStatus === 'unreachable' && (
+                <div className="flex items-center justify-between gap-2 pt-0.5 text-[10px] text-[#fde68a]">
+                  <span>
+                    {isPackagedApp && !effectiveServerUrl
+                      ? 'Packaged APK needs your live server URL for online play.'
+                      : 'Server host is unreachable. Verify the URL or play Offline.'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => handleSelectMode('offline_local')}
+                    className="shrink-0 px-2 py-0.5 rounded-[6px] border border-[#34d399]/50 bg-[#064e3b]/70 text-[#d1fae5] font-semibold hover:bg-[#047857]/80 cursor-pointer"
+                  >
+                    Play Offline
+                  </button>
+                </div>
+              )}
             </div>
           )}
 
@@ -1241,7 +1276,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                 title={
                   supabaseOAuthReady
                     ? 'Sign in to the Official Server with Supabase OAuth'
-                    : 'Supabase OAuth (requires VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY on Official Server host)'
+                    : 'Supabase OAuth (requires live Official Server with Supabase Auth configured)'
                 }
                 onClick={() => {
                   unlockSfxAudio();
@@ -1253,6 +1288,17 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                 <Globe className="w-3.5 h-3.5 text-[#34d399] shrink-0" />
                 <span>Supabase OAuth · Official Server</span>
               </button>
+              {pendingOAuthUrl && /^https?:\/\//i.test(pendingOAuthUrl) && (
+                <a
+                  href={pendingOAuthUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  data-testid="oauth-external-browser-link"
+                  className="w-full py-1.5 px-3 rounded-[8px] border border-[#38bdf8]/55 bg-[#082f49]/85 hover:bg-[#0c4a6e] text-[11px] font-semibold text-[#e0f2fe] text-center"
+                >
+                  Browser didn&apos;t open? Tap here to finish sign-in
+                </a>
+              )}
             </div>
           )}
         </form>
