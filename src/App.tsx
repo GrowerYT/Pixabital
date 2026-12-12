@@ -84,8 +84,10 @@ import {
 import {
   clearSupabaseBrowserSession,
   consumeOfficialSupabaseOAuthToken,
+  consumePendingSupabaseOAuthAttempt,
+  isRunningInIframe,
   isSupabaseBrowserAuthConfigured,
-  startOfficialSupabaseOAuth,
+  savePendingSupabaseOAuthAttempt,
 } from './lib/supabaseClient.ts';
 
 import {
@@ -2192,11 +2194,13 @@ export default function App() {
   useEffect(() => {
     if (supabaseOAuthHandledRef.current) return;
     if (typeof window === 'undefined' || getConnectionMode() !== 'official') return;
-    const hasOAuthRedirect =
+    const currentUrl = new URL(window.location.href);
+    const oauthAttemptParam = currentUrl.searchParams.get('oauth_attempt')?.trim() ?? '';
+    const hasLegacyOAuthRedirect =
       window.location.search.includes('code=') ||
       window.location.hash.includes('access_token=') ||
       window.location.hash.includes('refresh_token=');
-    if (!hasOAuthRedirect) return;
+    if (!oauthAttemptParam && !hasLegacyOAuthRedirect) return;
     supabaseOAuthHandledRef.current = true;
 
     let cancelled = false;
@@ -2210,6 +2214,43 @@ export default function App() {
 
     void (async () => {
       try {
+        if (oauthAttemptParam) {
+          currentUrl.searchParams.delete('oauth_attempt');
+          window.history.replaceState({}, document.title, currentUrl.toString());
+          const pending = consumePendingSupabaseOAuthAttempt(oauthAttemptParam);
+          if (!pending) {
+            if (!cancelled) {
+              setErrorMessage('Supabase OAuth session could not be resumed. Please sign in again.');
+              setAppState('auth');
+              setAuthSubmitting(false);
+            }
+            return;
+          }
+          const claimRes = await apiFetch('/api/auth/supabase/claim', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(pending),
+          });
+          const claimData = await claimRes.json();
+          if (cancelled) return;
+          if (!claimRes.ok || !claimData.ok || claimData.status !== 'ready') {
+            setErrorMessage(claimData.message ?? 'Supabase OAuth sign-in did not complete.');
+            setAppState('auth');
+            setAuthSubmitting(false);
+            return;
+          }
+          const resolvedServerInfo = (claimData.serverInfo ?? claimData.user?.serverInfo ?? null) as ServerIdentityInfo | null;
+          if (resolvedServerInfo) {
+            setServerInfo(resolvedServerInfo);
+          }
+          await finishAuthSuccess(
+            claimData.token,
+            { ...claimData.user, serverInfo: resolvedServerInfo ?? undefined },
+            claimData.gameConfig
+          );
+          return;
+        }
+
         const accessToken = await consumeOfficialSupabaseOAuthToken();
         if (cancelled) return;
         if (!accessToken) {
@@ -2532,18 +2573,214 @@ export default function App() {
     [finishAuthSuccess, handleSelectPrivateServer, startAuthCinematicLaunch]
   );
 
-  const handleSupabaseOAuth = useCallback(async (provider: 'google' = 'google') => {
-    soundEngine.uiClick();
-    setErrorMessage(null);
-    if (getConnectionMode() !== 'official') {
-      setErrorMessage('Supabase OAuth sign-in is only supported on the Official Server.');
-      return;
-    }
-    const res = await startOfficialSupabaseOAuth(provider);
-    if (!res.ok) {
-      setErrorMessage(res.message);
-    }
+  const [serverSupabaseOAuthReady, setServerSupabaseOAuthReady] = useState<boolean>(() =>
+    isSupabaseBrowserAuthConfigured()
+  );
+  const activeOAuthCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    if (connectionMode !== 'official') return;
+    let cancelled = false;
+    void apiFetch('/api/health')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!cancelled && data && typeof data.supabaseAuthConfigured === 'boolean') {
+          setServerSupabaseOAuthReady(data.supabaseAuthConfigured);
+        }
+      })
+      .catch(() => {
+        // ignore transient health probe failure
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [connectionMode]);
+
+  useEffect(() => {
+    return () => {
+      activeOAuthCleanupRef.current?.();
+      activeOAuthCleanupRef.current = null;
+    };
   }, []);
+
+  const handleSupabaseOAuth = useCallback(
+    async (provider: 'google' = 'google') => {
+      soundEngine.uiClick();
+      setErrorMessage(null);
+      if (getConnectionMode() !== 'official') {
+        setErrorMessage('Supabase OAuth sign-in is only supported on the Official Server.');
+        return;
+      }
+
+      activeOAuthCleanupRef.current?.();
+      activeOAuthCleanupRef.current = null;
+
+      // Open popup synchronously inside click gesture so browsers never block it.
+      const popup = window.open(
+        'about:blank',
+        'pixabyte_supabase_oauth',
+        'width=540,height=680,menubar=no,toolbar=no,location=yes,status=no,resizable=yes,scrollbars=yes'
+      );
+      if (popup) {
+        try {
+          popup.document.title = 'Connecting to Supabase OAuth...';
+          popup.document.body.style.cssText =
+            'margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#07111f;color:#e2e8f0;font-family:system-ui,sans-serif;';
+          popup.document.body.textContent = 'Redirecting to Official Server sign-in...';
+        } catch {
+          // ignore cross-origin document write errors
+        }
+      }
+
+      setAuthSubmitting(true);
+      try {
+        const startRes = await apiFetch('/api/auth/supabase/start', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ provider }),
+        });
+        const startData = (await startRes.json().catch(() => ({}))) as {
+          ok?: boolean;
+          message?: string;
+          attemptId?: string;
+          pollSecret?: string;
+          authorizeUrl?: string;
+        };
+
+        if (!startRes.ok || !startData.ok || !startData.authorizeUrl || !startData.attemptId || !startData.pollSecret) {
+          if (popup && !popup.closed) popup.close();
+          setErrorMessage(
+            startData.message ??
+              'Supabase OAuth is not configured yet on this Official Server host.'
+          );
+          setAuthSubmitting(false);
+          return;
+        }
+
+        const { attemptId, pollSecret, authorizeUrl } = startData;
+
+        if (!popup || popup.closed) {
+          // If popups are blocked outside an iframe, fall back to a top-level redirect cleanly.
+          if (!isRunningInIframe()) {
+            savePendingSupabaseOAuthAttempt(attemptId, pollSecret);
+            window.location.assign(authorizeUrl);
+            return;
+          }
+          setErrorMessage(
+            'Popup was blocked by your browser. Please allow popups for this site and click Supabase OAuth again.'
+          );
+          setAuthSubmitting(false);
+          return;
+        }
+
+        popup.location.replace(authorizeUrl);
+        // Release submitting lock immediately once popup opens so users are never trapped
+        // if they close the Google popup under strict Cross-Origin-Opener-Policy.
+        setAuthSubmitting(false);
+
+        let settled = false;
+        let claiming = false;
+        let pollTimer: number | null = null;
+        let timeoutTimer: number | null = null;
+
+        const cleanup = () => {
+          window.removeEventListener('message', onMessage);
+          if (pollTimer !== null) window.clearInterval(pollTimer);
+          if (timeoutTimer !== null) window.clearTimeout(timeoutTimer);
+          pollTimer = null;
+          timeoutTimer = null;
+          if (activeOAuthCleanupRef.current === cleanup) {
+            activeOAuthCleanupRef.current = null;
+          }
+        };
+        activeOAuthCleanupRef.current = cleanup;
+
+        const finishWithError = (msg: string) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          setErrorMessage(msg);
+          setAuthSubmitting(false);
+        };
+
+        const attemptClaim = async (): Promise<void> => {
+          if (settled || claiming) return;
+          claiming = true;
+          try {
+            const claimRes = await apiFetch('/api/auth/supabase/claim', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ attemptId, pollSecret }),
+            });
+            const claimData = (await claimRes.json().catch(() => ({}))) as {
+              ok?: boolean;
+              status?: string;
+              message?: string;
+              token?: string;
+              user?: AuthUserProfile;
+              serverInfo?: ServerIdentityInfo;
+              gameConfig?: GameConfig;
+            };
+            if (settled) return;
+
+            if (claimData.status === 'ready' && claimData.ok && claimData.token && claimData.user) {
+              settled = true;
+              cleanup();
+              const resolvedServerInfo = (claimData.serverInfo ?? claimData.user.serverInfo ?? null) as ServerIdentityInfo | null;
+              if (resolvedServerInfo) {
+                setServerInfo(resolvedServerInfo);
+              }
+              setAuthSubmitting(false);
+              await finishAuthSuccess(
+                claimData.token,
+                { ...claimData.user, serverInfo: resolvedServerInfo ?? undefined },
+                claimData.gameConfig ?? gameConfig
+              );
+              return;
+            }
+
+            if (claimData.status === 'error' || claimData.status === 'expired' || (!claimRes.ok && claimRes.status !== 429)) {
+              finishWithError(claimData.message ?? 'Supabase OAuth sign-in failed.');
+              return;
+            }
+          } catch {
+            // Keep polling until timeout on transient network error
+          } finally {
+            claiming = false;
+          }
+        };
+
+        const onMessage = (event: MessageEvent) => {
+          if (event.origin !== window.location.origin) return;
+          const payload = event.data as {
+            type?: string;
+            ok?: boolean;
+            attemptId?: string;
+            error?: string;
+          } | null;
+          if (!payload || payload.type !== 'PIXABYTE_SUPABASE_OAUTH_DONE') return;
+          if (payload.attemptId && payload.attemptId !== attemptId) return;
+          if (payload.ok === false) {
+            finishWithError(payload.error || 'Supabase OAuth sign-in failed.');
+            return;
+          }
+          void attemptClaim();
+        };
+
+        window.addEventListener('message', onMessage);
+        pollTimer = window.setInterval(() => {
+          void attemptClaim();
+        }, 1200);
+        timeoutTimer = window.setTimeout(() => {
+          cleanup();
+        }, 5 * 60 * 1000);
+      } catch {
+        setErrorMessage('Could not reach the Official Server to start Supabase OAuth.');
+        setAuthSubmitting(false);
+      }
+    },
+    [finishAuthSuccess, gameConfig]
+  );
 
   const handleEnterWorld = useCallback(
     (targetWorldName: string) => {
@@ -2794,7 +3031,7 @@ export default function App() {
             onRegister={handleRegister}
             onHostPrivateServer={handleHostPrivateServer}
             onSupabaseOAuth={handleSupabaseOAuth}
-            supabaseOAuthReady={isSupabaseBrowserAuthConfigured()}
+            supabaseOAuthReady={serverSupabaseOAuthReady || isSupabaseBrowserAuthConfigured()}
             errorMessage={errorMessage}
             submitting={authSubmitting}
           />

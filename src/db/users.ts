@@ -2,6 +2,8 @@ import { and, desc, eq, gt, inArray, isNull, or } from 'drizzle-orm';
 import type { GameAnnouncement } from '../game/announcements.ts';
 import type { WorldState } from '../game/worldGen.ts';
 import {
+  ensureOfficialDatabaseSchema,
+  formatDatabaseError,
   getDrizzleDb,
   isSupabasePostgresConfigured,
   markDatabaseHealth,
@@ -71,6 +73,21 @@ function getPgErrorCode(err: unknown): string | undefined {
   return undefined;
 }
 
+const NON_RETRYABLE_PG_CODES = new Set([
+  '23503', // foreign_key_violation
+  '23505', // unique_violation
+  '23514', // check_violation
+  '22P02', // invalid_text_representation
+  '28P01', // invalid_password
+  '28000', // invalid_authorization_specification
+  '3D000', // invalid_catalog_name
+  '42501', // insufficient_privilege
+  '42P01', // undefined_table
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'ECONNREFUSED',
+]);
+
 async function withSqlRetry<T>(operation: () => Promise<T>, maxAttempts = 3): Promise<T> {
   let lastError: unknown;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -80,9 +97,9 @@ async function withSqlRetry<T>(operation: () => Promise<T>, maxAttempts = 3): Pr
       return result;
     } catch (err) {
       lastError = err;
-      // Don't retry deterministic constraint violations
       const code = getPgErrorCode(err);
-      if (code === '23503' || code === '23505' || code === '23514' || code === '22P02') {
+      if (code && NON_RETRYABLE_PG_CODES.has(code)) {
+        markDatabaseHealth(false, err);
         throw err;
       }
       if (attempt < maxAttempts) {
@@ -202,7 +219,7 @@ export async function getUserByUid(uid: string) {
 }
 
 export async function syncAccountToSql(cred: SqlAccountInput): Promise<void> {
-  if (!isSupabasePostgresConfigured()) return;
+  if (!(await ensureOfficialDatabaseSchema())) return;
   const db = getDrizzleDb();
   if (!db) return;
   try {
@@ -235,7 +252,7 @@ export async function syncAccountToSql(cred: SqlAccountInput): Promise<void> {
         })
     );
   } catch (err) {
-    console.warn('[Supabase Postgres] Account sync warning:', err instanceof Error ? err.message : err);
+    console.warn('[Supabase Postgres] Account sync warning:', formatDatabaseError(err));
   }
 }
 
@@ -254,7 +271,7 @@ export async function deleteAccountFromSql(accountId: string): Promise<boolean> 
 }
 
 export async function syncSessionToSql(session: SqlSessionInput): Promise<void> {
-  if (!isSupabasePostgresConfigured()) return;
+  if (!(await ensureOfficialDatabaseSchema())) return;
   const db = getDrizzleDb();
   if (!db) return;
   const createdAtMs = session.createdAt || Date.now();
@@ -281,7 +298,7 @@ export async function syncSessionToSql(session: SqlSessionInput): Promise<void> 
     );
   } catch (err) {
     if (getPgErrorCode(err) !== '23503') {
-      console.warn('[Supabase Postgres] Session sync warning:', err instanceof Error ? err.message : err);
+      console.warn('[Supabase Postgres] Session sync warning:', formatDatabaseError(err));
     }
   }
 }
@@ -323,7 +340,7 @@ export async function revokeAccountSessionsInSql(accountId: string): Promise<voi
 }
 
 export async function syncPlayerSnapshotToSql(input: SqlPlayerSnapshotInput): Promise<void> {
-  if (!isSupabasePostgresConfigured()) return;
+  if (!(await ensureOfficialDatabaseSchema())) return;
   const db = getDrizzleDb();
   if (!db) return;
   const safeProfile = toSafeJsonb(input.profileData);
@@ -383,12 +400,12 @@ export async function syncPlayerSnapshotToSql(input: SqlPlayerSnapshotInput): Pr
         })
     );
   } catch (err) {
-    console.warn('[Supabase Postgres] Player snapshot sync warning:', err instanceof Error ? err.message : err);
+    console.warn('[Supabase Postgres] Player snapshot sync warning:', formatDatabaseError(err));
   }
 }
 
 export async function syncWorldSnapshotToSql(state: WorldState): Promise<void> {
-  if (!isSupabasePostgresConfigured()) return;
+  if (!(await ensureOfficialDatabaseSchema())) return;
   const db = getDrizzleDb();
   if (!db) return;
   const safeName = String(state.name ?? '').trim().toUpperCase();
@@ -447,11 +464,11 @@ export async function syncWorldSnapshotToSql(state: WorldState): Promise<void> {
         await upsertWorld(null);
         return;
       } catch (retryErr) {
-        console.warn('[Supabase Postgres] World snapshot retry warning:', retryErr instanceof Error ? retryErr.message : retryErr);
+        console.warn('[Supabase Postgres] World snapshot retry warning:', formatDatabaseError(retryErr));
         return;
       }
     }
-    console.warn('[Supabase Postgres] World snapshot sync warning:', err instanceof Error ? err.message : err);
+    console.warn('[Supabase Postgres] World snapshot sync warning:', formatDatabaseError(err));
   }
 }
 
@@ -459,7 +476,7 @@ export async function syncAnnouncementsToSql(
   items: readonly GameAnnouncement[],
   deletedId?: string
 ): Promise<void> {
-  if (!isSupabasePostgresConfigured()) return;
+  if (!(await ensureOfficialDatabaseSchema())) return;
   const db = getDrizzleDb();
   if (!db) return;
 
@@ -515,14 +532,14 @@ export async function syncAnnouncementsToSql(
       );
     }
   } catch (err) {
-    console.warn('[Supabase Postgres] Announcements sync warning:', err instanceof Error ? err.message : err);
+    console.warn('[Supabase Postgres] Announcements sync warning:', formatDatabaseError(err));
   }
 }
 
 const pendingAppStateChains = new Map<string, Promise<void>>();
 
 export async function syncAppStateToSql(key: string, value: Record<string, unknown>): Promise<void> {
-  if (!isSupabasePostgresConfigured()) return;
+  if (!(await ensureOfficialDatabaseSchema())) return;
   const db = getDrizzleDb();
   if (!db) return;
   const safeKey = String(key ?? '').trim();
@@ -557,7 +574,7 @@ export async function syncAppStateToSql(key: string, value: Record<string, unkno
           await syncAnnouncementsToSql(safeValue.items as GameAnnouncement[], deletedId);
         }
       } catch (err) {
-        console.warn('[Supabase Postgres] app_state sync warning:', err instanceof Error ? err.message : err);
+        console.warn('[Supabase Postgres] app_state sync warning:', formatDatabaseError(err));
       }
     });
 
@@ -573,7 +590,7 @@ export async function loadAllSnapshotsFromSql(): Promise<{
   announcementRows: GameAnnouncement[];
   appStates: Record<string, Record<string, unknown>>;
 }> {
-  if (!isSupabasePostgresConfigured()) {
+  if (!(await ensureOfficialDatabaseSchema())) {
     return {
       accounts: [],
       sessions: [],
@@ -669,7 +686,7 @@ export async function loadAllSnapshotsFromSql(): Promise<{
       appStates,
     };
   } catch (err) {
-    console.warn('[Supabase Postgres] Initial hydration warning:', err instanceof Error ? err.message : err);
+    console.warn('[Supabase Postgres] Initial hydration warning:', formatDatabaseError(err));
     return {
       accounts: [],
       sessions: [],

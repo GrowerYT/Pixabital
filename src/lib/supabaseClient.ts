@@ -18,6 +18,54 @@ export function isSupabaseBrowserAuthConfigured(): boolean {
   return readBrowserSupabaseConfig() !== null;
 }
 
+const PENDING_OAUTH_ATTEMPT_KEY = 'pxr_pending_supabase_oauth_attempt';
+
+export function isRunningInIframe(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.self !== window.top;
+  } catch {
+    return true;
+  }
+}
+
+export function savePendingSupabaseOAuthAttempt(attemptId: string, pollSecret: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    sessionStorage.setItem(
+      PENDING_OAUTH_ATTEMPT_KEY,
+      JSON.stringify({ attemptId, pollSecret, savedAt: Date.now() })
+    );
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function consumePendingSupabaseOAuthAttempt(
+  expectedAttemptId?: string
+): { attemptId: string; pollSecret: string } | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = sessionStorage.getItem(PENDING_OAUTH_ATTEMPT_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { attemptId?: string; pollSecret?: string; savedAt?: number };
+    if (!parsed.attemptId || !parsed.pollSecret) {
+      sessionStorage.removeItem(PENDING_OAUTH_ATTEMPT_KEY);
+      return null;
+    }
+    if (expectedAttemptId && parsed.attemptId !== expectedAttemptId) {
+      return null;
+    }
+    sessionStorage.removeItem(PENDING_OAUTH_ATTEMPT_KEY);
+    if (parsed.savedAt && Date.now() - parsed.savedAt > 12 * 60 * 1000) {
+      return null;
+    }
+    return { attemptId: parsed.attemptId, pollSecret: parsed.pollSecret };
+  } catch {
+    return null;
+  }
+}
+
 export function getSupabaseBrowserClient(): SupabaseClient | null {
   const cfg = readBrowserSupabaseConfig();
   if (!cfg) return null;
@@ -26,7 +74,9 @@ export function getSupabaseBrowserClient(): SupabaseClient | null {
       auth: {
         persistSession: true,
         autoRefreshToken: true,
-        detectSessionInUrl: true,
+        // Disable automatic URL detection so explicit consumeOfficialSupabaseOAuthToken
+        // never races with createClient() over the single-use PKCE code_verifier.
+        detectSessionInUrl: false,
         flowType: 'pkce',
       },
     });
@@ -42,7 +92,7 @@ export async function startOfficialSupabaseOAuth(
     return {
       ok: false,
       message:
-        'Supabase OAuth is not configured yet (set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY on the Official Server host).',
+        'Supabase OAuth is not configured yet on this Official Server host.',
     };
   }
   if (typeof window === 'undefined') {
@@ -76,25 +126,27 @@ export async function consumeOfficialSupabaseOAuthToken(): Promise<string | null
   try {
     const url = new URL(window.location.href);
     const hasOAuthCode = url.searchParams.has('code');
-    const hasHashToken =
-      window.location.hash.includes('access_token=') ||
-      window.location.hash.includes('refresh_token=');
+    const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+    const hashAccessToken = hashParams.get('access_token');
 
     if (hasOAuthCode) {
       const code = url.searchParams.get('code') ?? '';
-      if (code) {
-        await client.auth.exchangeCodeForSession(code).catch(() => null);
-      }
       url.searchParams.delete('code');
       window.history.replaceState({}, document.title, url.toString());
+      if (code) {
+        const { data } = await client.auth.exchangeCodeForSession(code);
+        if (data.session?.access_token) {
+          return data.session.access_token;
+        }
+      }
     }
 
-    if (hasHashToken) {
-      await new Promise((r) => setTimeout(r, 60));
+    if (hashAccessToken) {
       window.history.replaceState({}, document.title, `${url.pathname}${url.search}`);
+      return hashAccessToken;
     }
 
-    if (!hasOAuthCode && !hasHashToken) {
+    if (!hasOAuthCode) {
       return null;
     }
 

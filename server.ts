@@ -16,6 +16,8 @@ import {
 import { getFishingLeaderboardFromSql, getUsers } from './src/db/users.ts';
 import { APP_VERSION, type HostedAccessMode } from './src/game/version.ts';
 import {
+  exchangeSupabasePkceCode,
+  getSupabaseAdminConfig,
   isSupabaseAdminConfigured,
   verifySupabaseAccessToken,
 } from './src/lib/supabaseAdmin.ts';
@@ -29,6 +31,7 @@ export async function createPixaByteServer(options?: {
   rootDataDir?: string;
 }) {
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '2mb' }));
   app.use(express.text({ type: 'text/plain', limit: '64kb' }));
 
@@ -45,15 +48,22 @@ export async function createPixaByteServer(options?: {
   });
 
   if (!isTestRuntime && officialStore.isSqlSyncEnabled()) {
+    let schemaReady = false;
     try {
-      await ensureOfficialDatabaseSchema();
+      schemaReady = await ensureOfficialDatabaseSchema();
     } catch (err) {
       console.warn('Supabase schema bootstrap warning on startup:', err);
     }
-    try {
-      await officialStore.hydrateFromDatabase();
-    } catch (err) {
-      console.warn('Database hydration skipped on startup:', err);
+    if (schemaReady) {
+      try {
+        await officialStore.hydrateFromDatabase();
+      } catch (err) {
+        console.warn('Database hydration skipped on startup:', err);
+      }
+    } else {
+      console.warn(
+        '[Supabase Postgres] Database schema bootstrap failed on startup — running Official Server in Local Vault fallback until DATABASE_URL connects.'
+      );
     }
     try {
       await officialStore.runHomeworldV2Migration();
@@ -584,6 +594,355 @@ export async function createPixaByteServer(options?: {
       serverInfo: runtime.getServerInfoFor(account),
       gameConfig: runtime.store.getGameConfig(),
       announcements: runtime.store.getAnnouncements(account.role),
+    });
+  });
+
+  interface PendingSupabaseOAuthAttempt {
+    attemptId: string;
+    pollSecretHash: string;
+    codeVerifier: string;
+    provider: string;
+    createdAt: number;
+    expiresAt: number;
+    status: 'pending' | 'ready' | 'error';
+    authPayload?: {
+      token: string;
+      user: ReturnType<ServerRuntime['buildAuthUser']>;
+      serverInfo: ReturnType<ServerRuntime['getServerInfoFor']>;
+      gameConfig: ReturnType<AuthoritativeWorldStore['getGameConfig']>;
+      announcements: ReturnType<AuthoritativeWorldStore['getAnnouncements']>;
+    };
+    errorMessage?: string;
+  }
+
+  const OAUTH_ATTEMPT_TTL_MS = 10 * 60 * 1000;
+  const MAX_OAUTH_ATTEMPTS = 500;
+  const oauthStoreGlobal = globalThis as typeof globalThis & {
+    __pxrSupabaseOAuthAttempts?: Map<string, PendingSupabaseOAuthAttempt>;
+  };
+  const supabaseOAuthAttempts = (oauthStoreGlobal.__pxrSupabaseOAuthAttempts ??= new Map());
+
+  function sha256Hex(value: string): string {
+    return crypto.createHash('sha256').update(value, 'utf8').digest('hex');
+  }
+
+  function createPkcePair(): { codeVerifier: string; codeChallenge: string } {
+    const codeVerifier = crypto.randomBytes(48).toString('base64url');
+    const codeChallenge = crypto.createHash('sha256').update(codeVerifier, 'ascii').digest('base64url');
+    return { codeVerifier, codeChallenge };
+  }
+
+  function pruneSupabaseOAuthAttempts(): void {
+    const now = Date.now();
+    for (const [key, entry] of supabaseOAuthAttempts.entries()) {
+      if (entry.expiresAt <= now) {
+        supabaseOAuthAttempts.delete(key);
+      }
+    }
+    while (supabaseOAuthAttempts.size >= MAX_OAUTH_ATTEMPTS) {
+      const oldest = supabaseOAuthAttempts.keys().next().value;
+      if (!oldest) break;
+      supabaseOAuthAttempts.delete(oldest);
+    }
+  }
+
+  function resolveOAuthAppBaseUrl(req: express.Request): string {
+    const envAppUrl = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+    if (envAppUrl && envAppUrl !== 'MY_APP_URL' && /^https?:\/\/.+/i.test(envAppUrl)) {
+      return envAppUrl;
+    }
+    const originHeader = (req.header('origin') || '').trim().replace(/\/+$/, '');
+    if (originHeader && /^https?:\/\/.+/i.test(originHeader)) {
+      return originHeader;
+    }
+    const host = (req.get('host') || `localhost:${PORT}`).trim();
+    const proto = req.protocol || 'http';
+    return `${proto}://${host}`;
+  }
+
+  function renderSupabaseOAuthCallbackHtml(options: {
+    ok: boolean;
+    attemptId: string;
+    errorMessage?: string;
+  }): string {
+    const msgPayload = options.ok
+      ? { type: 'PIXABYTE_SUPABASE_OAUTH_DONE', ok: true, attemptId: options.attemptId }
+      : {
+          type: 'PIXABYTE_SUPABASE_OAUTH_DONE',
+          ok: false,
+          attemptId: options.attemptId,
+          error: options.errorMessage || 'Supabase OAuth sign-in failed.',
+        };
+    const safeJson = JSON.stringify(msgPayload).replace(/</g, '\\u003c');
+    const safeAttemptParam = encodeURIComponent(options.attemptId || '');
+    const titleText = options.ok ? 'Official Server Sign-In Complete' : 'Sign-In Could Not Complete';
+    const bodyText = options.ok
+      ? 'Authentication succeeded! Returning to PixaByte Realms — you may close this window if it does not close automatically.'
+      : options.errorMessage || 'Authentication failed. You can close this window and try again.';
+    const safeBodyHtml = bodyText
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
+
+    return `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>${titleText}</title>
+    <style>
+      body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; background: #07111f; color: #e2e8f0; font-family: system-ui, -apple-system, sans-serif; padding: 24px; }
+      .card { max-width: 420px; width: 100%; border: 1px solid rgba(56,189,248,0.3); border-radius: 12px; background: #0b192c; padding: 20px 22px; text-align: center; }
+      h1 { margin: 0 0 10px; font-size: 16px; color: ${options.ok ? '#34d399' : '#f87171'}; }
+      p { margin: 0; font-size: 13px; line-height: 1.5; color: #cbd5e1; }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <h1>${titleText}</h1>
+      <p>${safeBodyHtml}</p>
+    </div>
+    <script>
+      (function () {
+        var msg = ${safeJson};
+        try {
+          if (window.opener && !window.opener.closed) {
+            window.opener.postMessage(msg, window.location.origin);
+            window.close();
+            return;
+          }
+        } catch (e) {}
+        try {
+          if (${options.attemptId ? 'true' : 'false'} && window.sessionStorage && window.sessionStorage.getItem('pxr_pending_supabase_oauth_attempt')) {
+            window.location.replace('/?oauth_attempt=${safeAttemptParam}');
+            return;
+          }
+        } catch (e) {}
+        try {
+          window.close();
+        } catch (e) {}
+      })();
+    </script>
+  </body>
+</html>`;
+  }
+
+  app.post('/api/auth/supabase/start', (req, res) => {
+    if (!checkAuthRateLimit(req, res, 'supabase_oauth_start', 30)) return;
+    const runtime = resolveRuntime(req, res);
+    if (!runtime) return;
+    if (runtime.serverId !== 'official') {
+      res.status(400).json({
+        ok: false,
+        message: 'Supabase OAuth sign-in is only supported on the Official Server.',
+      });
+      return;
+    }
+    const supabaseCfg = getSupabaseAdminConfig();
+    if (!supabaseCfg) {
+      res.status(503).json({
+        ok: false,
+        message: 'Supabase Auth is not configured on this Official Server host.',
+      });
+      return;
+    }
+
+    const rawProvider =
+      req.body && typeof req.body === 'object' && typeof (req.body as Record<string, unknown>).provider === 'string'
+        ? String((req.body as Record<string, unknown>).provider).trim().toLowerCase()
+        : 'google';
+    const allowedProviders = new Set(['google', 'github', 'discord']);
+    const provider = allowedProviders.has(rawProvider) ? rawProvider : 'google';
+
+    pruneSupabaseOAuthAttempts();
+    const attemptId = crypto.randomBytes(24).toString('hex');
+    const pollSecret = crypto.randomBytes(32).toString('hex');
+    const { codeVerifier, codeChallenge } = createPkcePair();
+    const now = Date.now();
+
+    supabaseOAuthAttempts.set(attemptId, {
+      attemptId,
+      pollSecretHash: sha256Hex(pollSecret),
+      codeVerifier,
+      provider,
+      createdAt: now,
+      expiresAt: now + OAUTH_ATTEMPT_TTL_MS,
+      status: 'pending',
+    });
+
+    const appBaseUrl = resolveOAuthAppBaseUrl(req);
+    const callbackUrl = `${appBaseUrl}/auth/supabase-callback?attempt=${encodeURIComponent(attemptId)}`;
+    const authorizeUrl = new URL(`${supabaseCfg.url}/auth/v1/authorize`);
+    authorizeUrl.searchParams.set('provider', provider);
+    authorizeUrl.searchParams.set('redirect_to', callbackUrl);
+    authorizeUrl.searchParams.set('code_challenge', codeChallenge);
+    authorizeUrl.searchParams.set('code_challenge_method', 's256');
+
+    res.json({
+      ok: true,
+      attemptId,
+      pollSecret,
+      authorizeUrl: authorizeUrl.toString(),
+      callbackUrl: `${appBaseUrl}/auth/supabase-callback`,
+    });
+  });
+
+  const handleSupabaseOAuthCallback = async (req: express.Request, res: express.Response) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    const attemptId = typeof req.query.attempt === 'string' ? req.query.attempt.trim() : '';
+    const authCode = typeof req.query.code === 'string' ? req.query.code.trim() : '';
+    const oauthError =
+      typeof req.query.error_description === 'string'
+        ? req.query.error_description.trim()
+        : typeof req.query.error === 'string'
+          ? req.query.error.trim()
+          : '';
+
+    const entry = attemptId ? supabaseOAuthAttempts.get(attemptId) : undefined;
+    if (!entry || entry.expiresAt <= Date.now()) {
+      if (attemptId) supabaseOAuthAttempts.delete(attemptId);
+      res
+        .status(200)
+        .type('text/html')
+        .send(
+          renderSupabaseOAuthCallbackHtml({
+            ok: false,
+            attemptId,
+            errorMessage: 'Sign-in session expired. Please close this window and try again.',
+          })
+        );
+      return;
+    }
+
+    if (oauthError || !authCode) {
+      const errMsg = oauthError || 'Supabase OAuth sign-in was cancelled or did not return an authorization code.';
+      entry.status = 'error';
+      entry.errorMessage = errMsg;
+      entry.expiresAt = Date.now() + 2 * 60 * 1000;
+      res
+        .status(200)
+        .type('text/html')
+        .send(renderSupabaseOAuthCallbackHtml({ ok: false, attemptId, errorMessage: errMsg }));
+      return;
+    }
+
+    const exchanged = await exchangeSupabasePkceCode(authCode, entry.codeVerifier);
+    if (!exchanged.ok) {
+      entry.status = 'error';
+      entry.errorMessage = exchanged.message;
+      entry.expiresAt = Date.now() + 2 * 60 * 1000;
+      res
+        .status(200)
+        .type('text/html')
+        .send(
+          renderSupabaseOAuthCallbackHtml({
+            ok: false,
+            attemptId,
+            errorMessage: exchanged.message,
+          })
+        );
+      return;
+    }
+
+    const loginResult = officialRuntime.store.loginOrCreateSupabaseAccount({
+      uid: exchanged.identity.uid,
+      email: exchanged.identity.email,
+      displayName: exchanged.identity.displayName,
+      emailVerified: exchanged.identity.emailVerified,
+    });
+
+    if (!loginResult.ok) {
+      entry.status = 'error';
+      entry.errorMessage = loginResult.message;
+      entry.expiresAt = Date.now() + 2 * 60 * 1000;
+      res
+        .status(200)
+        .type('text/html')
+        .send(
+          renderSupabaseOAuthCallbackHtml({
+            ok: false,
+            attemptId,
+            errorMessage: loginResult.message,
+          })
+        );
+      return;
+    }
+
+    entry.status = 'ready';
+    entry.codeVerifier = '';
+    entry.expiresAt = Date.now() + 2 * 60 * 1000;
+    entry.authPayload = {
+      token: loginResult.token,
+      user: officialRuntime.buildAuthUser(loginResult.account),
+      serverInfo: officialRuntime.getServerInfoFor(loginResult.account),
+      gameConfig: officialRuntime.store.getGameConfig(),
+      announcements: officialRuntime.store.getAnnouncements(loginResult.account.role),
+    };
+
+    res
+      .status(200)
+      .type('text/html')
+      .send(renderSupabaseOAuthCallbackHtml({ ok: true, attemptId }));
+  };
+
+  app.get(['/auth/supabase-callback', '/auth/supabase-callback/'], (req, res) => {
+    void handleSupabaseOAuthCallback(req, res);
+  });
+
+  app.post('/api/auth/supabase/claim', (req, res) => {
+    if (!checkAuthRateLimit(req, res, 'supabase_oauth_claim', 120)) return;
+    const runtime = resolveRuntime(req, res);
+    if (!runtime) return;
+    if (runtime.serverId !== 'official') {
+      res.status(400).json({
+        ok: false,
+        message: 'Supabase OAuth sign-in is only supported on the Official Server.',
+      });
+      return;
+    }
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const attemptId = typeof body.attemptId === 'string' ? body.attemptId.trim() : '';
+    const pollSecret = typeof body.pollSecret === 'string' ? body.pollSecret.trim() : '';
+    if (!attemptId || !pollSecret) {
+      res.status(400).json({ ok: false, status: 'error', message: 'Missing OAuth claim credentials.' });
+      return;
+    }
+
+    const entry = supabaseOAuthAttempts.get(attemptId);
+    if (!entry || entry.expiresAt <= Date.now()) {
+      if (attemptId) supabaseOAuthAttempts.delete(attemptId);
+      res.status(404).json({ ok: false, status: 'expired', message: 'OAuth sign-in session expired.' });
+      return;
+    }
+
+    const expectedBuf = Buffer.from(entry.pollSecretHash, 'utf8');
+    const actualBuf = Buffer.from(sha256Hex(pollSecret), 'utf8');
+    if (expectedBuf.length !== actualBuf.length || !crypto.timingSafeEqual(expectedBuf, actualBuf)) {
+      res.status(403).json({ ok: false, status: 'error', message: 'Invalid OAuth claim secret.' });
+      return;
+    }
+
+    if (entry.status === 'pending') {
+      res.json({ ok: true, status: 'pending' });
+      return;
+    }
+
+    // Single-use claim for both ready and error states
+    supabaseOAuthAttempts.delete(attemptId);
+    if (entry.status === 'error' || !entry.authPayload) {
+      res.json({
+        ok: false,
+        status: 'error',
+        message: entry.errorMessage || 'Supabase OAuth sign-in failed.',
+      });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      status: 'ready',
+      ...entry.authPayload,
     });
   });
 

@@ -8,6 +8,9 @@ declare global {
   var _supabaseSqlClient: Sql | undefined;
   var _supabaseDbHealthy: boolean | undefined;
   var _supabaseDbLastError: string | null | undefined;
+  var _supabaseSchemaReady: boolean | undefined;
+  var _supabaseSchemaInFlight: Promise<boolean> | undefined;
+  var _supabaseFatalConfigError: boolean | undefined;
 }
 
 export const isTestEnvironment = (): boolean =>
@@ -17,13 +20,81 @@ export const isTestEnvironment = (): boolean =>
       process.env.NODE_ENV === 'test'
   );
 
-export function getDatabaseConnectionString(): string {
-  const raw =
+function stripOuterQuotes(value: string): string {
+  const trimmed = String(value ?? '').trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+const POSTGRES_URI_PARTS_RE =
+  /^(postgres(?:ql)?:\/\/)([^:@/?#\s]+):([\s\S]+)@((?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::\d+)?(?:[/?][^\s@]*)?)$/i;
+
+export function normalizePostgresConnectionString(rawConnStr: string): string {
+  const trimmed = stripOuterQuotes(rawConnStr);
+  if (!trimmed) return '';
+
+  // Match scheme://username:password@host[:port][/db[?query]]
+  // Greedy password capture splits at the final '@' before a valid host authority,
+  // safely handling unencoded '/', '?', '#', ':', '[', ']', or '@' in database passwords.
+  const match = trimmed.match(POSTGRES_URI_PARTS_RE);
+  if (!match) return trimmed;
+
+  const [, scheme, rawUser, rawPassword, hostAndRest] = match;
+  // Only percent-encode if the password contains unencoded reserved URI/whitespace characters.
+  if (/[/:?@#[\]\\{}|^`\s]/.test(rawPassword)) {
+    const safeUser = /%[0-9A-Fa-f]{2}/.test(rawUser) ? rawUser : encodeURIComponent(rawUser);
+    return `${scheme}${safeUser}:${encodeURIComponent(rawPassword)}@${hostAndRest}`;
+  }
+  return trimmed;
+}
+
+export function extractPostgresPasswordCandidates(rawConnStr: string): string[] {
+  const trimmed = stripOuterQuotes(rawConnStr);
+  const match = trimmed.match(POSTGRES_URI_PARTS_RE);
+  if (!match) return [];
+  const rawPassword = match[3];
+  const candidates: string[] = [];
+  const pushUnique = (val: string) => {
+    if (val && !candidates.includes(val)) {
+      candidates.push(val);
+    }
+  };
+
+  pushUnique(rawPassword);
+  if (/%[0-9A-Fa-f]{2}/.test(rawPassword)) {
+    try {
+      pushUnique(decodeURIComponent(rawPassword));
+    } catch {
+      // ignore invalid percent sequences
+    }
+  }
+  // Common Supabase copy-paste mistake: replacing YOUR-PASSWORD inside [YOUR-PASSWORD]
+  // while leaving the literal square brackets around the password.
+  for (const base of [...candidates]) {
+    if (base.length > 2 && base.startsWith('[') && base.endsWith(']')) {
+      pushUnique(base.slice(1, -1));
+    }
+  }
+  return candidates;
+}
+
+function getRawDatabaseConnectionString(): string {
+  return stripOuterQuotes(
     process.env.DATABASE_URL ||
-    process.env.SUPABASE_DB_URL ||
-    process.env.POSTGRES_URL ||
-    '';
-  return raw.trim();
+      process.env.SUPABASE_DB_URL ||
+      process.env.POSTGRES_URL ||
+      ''
+  );
+}
+
+export function getDatabaseConnectionString(): string {
+  return normalizePostgresConnectionString(getRawDatabaseConnectionString());
 }
 
 export function isValidPostgresConnectionString(connStr: string): boolean {
@@ -42,19 +113,24 @@ function shouldUseSsl(connStr: string): boolean {
   return true;
 }
 
+function createSqlClientInstance(connStr: string, passwordOverride?: string): Sql {
+  return postgres(connStr, {
+    ...(passwordOverride !== undefined ? { password: passwordOverride } : {}),
+    // Required for Supabase Supavisor Transaction Pooler (port 6543)
+    prepare: false,
+    max: 8,
+    idle_timeout: 20,
+    connect_timeout: 15,
+    ssl: shouldUseSsl(connStr) ? 'require' : false,
+    onnotice: () => {},
+  });
+}
+
 export function getSqlClient(): Sql | null {
   const connStr = getDatabaseConnectionString();
   if (!isValidPostgresConnectionString(connStr)) return null;
   if (!global._supabaseSqlClient) {
-    global._supabaseSqlClient = postgres(connStr, {
-      // Required for Supabase Supavisor Transaction Pooler (port 6543)
-      prepare: false,
-      max: 8,
-      idle_timeout: 20,
-      connect_timeout: 15,
-      ssl: shouldUseSsl(connStr) ? 'require' : false,
-      onnotice: () => {},
-    });
+    global._supabaseSqlClient = createSqlClientInstance(connStr);
   }
   return global._supabaseSqlClient;
 }
@@ -77,12 +153,46 @@ export function getDatabaseHealthState(): {
   };
 }
 
+function redactDatabaseSecrets(text: string): string {
+  return text
+    .replace(/(postgres(?:ql)?:\/\/)([^:@\s]+):([^@\s]+)@/gi, '$1$2:***@')
+    .replace(/(ENOTFOUND\s+postgres(?:\.[a-z0-9_-]+)?):[^\s]+/gi, '$1:***(check DATABASE_URL password encoding)');
+}
+
+export function formatDatabaseError(error: unknown): string {
+  if (!error) return 'Unknown database error';
+  const visited = new Set<unknown>();
+  const parts: string[] = [];
+  let curr: unknown = error;
+  while (curr && typeof curr === 'object' && !visited.has(curr)) {
+    visited.add(curr);
+    const obj = curr as { code?: unknown; message?: unknown; detail?: unknown; cause?: unknown };
+    const code = typeof obj.code === 'string' && obj.code ? `[${obj.code}] ` : '';
+    const msg = typeof obj.message === 'string' ? obj.message.split('\n')[0] : '';
+    const detail = typeof obj.detail === 'string' && obj.detail ? ` (${obj.detail})` : '';
+    if (msg) {
+      parts.push(redactDatabaseSecrets(`${code}${msg}${detail}`));
+    } else if (code) {
+      parts.push(code.trim());
+    }
+    curr = obj.cause;
+  }
+  if (parts.length === 0) {
+    return redactDatabaseSecrets(error instanceof Error ? error.message : String(error));
+  }
+  // Prefer the deepest Postgres driver cause first so Drizzle's "Failed query: ..." does not mask the root error.
+  if (parts.length > 1) {
+    return `${parts[parts.length - 1]} — ${parts[0].slice(0, 180)}`;
+  }
+  return parts[0];
+}
+
 export function markDatabaseHealth(healthy: boolean, error?: unknown): void {
   global._supabaseDbHealthy = healthy;
   if (healthy) {
     global._supabaseDbLastError = null;
   } else if (error) {
-    global._supabaseDbLastError = error instanceof Error ? error.message : String(error);
+    global._supabaseDbLastError = formatDatabaseError(error);
   }
 }
 
@@ -95,6 +205,9 @@ export async function closeSqlClient(): Promise<void> {
     }
     global._supabaseSqlClient = undefined;
   }
+  global._supabaseSchemaReady = undefined;
+  global._supabaseSchemaInFlight = undefined;
+  global._supabaseFatalConfigError = undefined;
 }
 
 const FALLBACK_BOOTSTRAP_SQL = `
@@ -185,26 +298,66 @@ CREATE TABLE IF NOT EXISTS app_state (
 );
 `;
 
+const FATAL_BOOTSTRAP_CODES = new Set(['28P01', '28000', '3D000', 'ENOTFOUND']);
+
+function extractErrorCode(err: unknown): string | undefined {
+  let curr: unknown = err;
+  const seen = new Set<unknown>();
+  while (curr && typeof curr === 'object' && !seen.has(curr)) {
+    seen.add(curr);
+    const obj = curr as { code?: unknown; cause?: unknown };
+    if (typeof obj.code === 'string' && obj.code) return obj.code;
+    curr = obj.cause;
+  }
+  return undefined;
+}
+
 export async function ensureOfficialDatabaseSchema(): Promise<boolean> {
   if (!isSupabasePostgresConfigured()) return false;
+  if (global._supabaseSchemaReady) return true;
+  if (global._supabaseFatalConfigError) return false;
+  if (global._supabaseSchemaInFlight) return global._supabaseSchemaInFlight;
+
   const sql = getSqlClient();
   if (!sql) return false;
-  try {
-    const migrationPath = path.resolve(
-      process.cwd(),
-      'supabase',
-      'migrations',
-      '0001_initial_schema.sql'
-    );
-    const ddl = fs.existsSync(migrationPath)
-      ? fs.readFileSync(migrationPath, 'utf8')
-      : FALLBACK_BOOTSTRAP_SQL;
-    await sql.unsafe(ddl);
-    markDatabaseHealth(true);
-    return true;
-  } catch (err) {
-    markDatabaseHealth(false, err);
-    console.warn('[Supabase Postgres] Schema bootstrap warning:', err instanceof Error ? err.message : err);
-    return false;
-  }
+
+  global._supabaseSchemaInFlight = (async () => {
+    try {
+      const migrationPath = path.resolve(
+        process.cwd(),
+        'supabase',
+        'migrations',
+        '0001_initial_schema.sql'
+      );
+      const ddl = fs.existsSync(migrationPath)
+        ? fs.readFileSync(migrationPath, 'utf8')
+        : FALLBACK_BOOTSTRAP_SQL;
+      try {
+        await sql.unsafe(ddl);
+      } catch (migrationErr) {
+        // If role grants/RLS statements fail under restricted DB roles, ensure core tables still exist.
+        if (ddl !== FALLBACK_BOOTSTRAP_SQL) {
+          await sql.unsafe(FALLBACK_BOOTSTRAP_SQL);
+        } else {
+          throw migrationErr;
+        }
+      }
+      global._supabaseSchemaReady = true;
+      global._supabaseFatalConfigError = false;
+      markDatabaseHealth(true);
+      return true;
+    } catch (err) {
+      const code = extractErrorCode(err);
+      if (code && FATAL_BOOTSTRAP_CODES.has(code)) {
+        global._supabaseFatalConfigError = true;
+      }
+      markDatabaseHealth(false, err);
+      console.warn('[Supabase Postgres] Schema bootstrap warning:', formatDatabaseError(err));
+      return false;
+    } finally {
+      global._supabaseSchemaInFlight = undefined;
+    }
+  })();
+
+  return global._supabaseSchemaInFlight;
 }

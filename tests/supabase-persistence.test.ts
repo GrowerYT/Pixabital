@@ -6,8 +6,11 @@ import test from 'node:test';
 import { createPixaByteServer } from '../server.ts';
 import { AuthoritativeWorldStore } from '../server/worldStore.ts';
 import {
+  extractPostgresPasswordCandidates,
+  formatDatabaseError,
   isSupabasePostgresConfigured,
   isValidPostgresConnectionString,
+  normalizePostgresConnectionString,
 } from '../src/db/index.ts';
 import { isSupabaseAdminConfigured } from '../src/lib/supabaseAdmin.ts';
 
@@ -15,7 +18,7 @@ function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
-test('Supabase Postgres connection validation and local fallback defaults', () => {
+test('Supabase Postgres connection validation, password normalization, and secret redaction', () => {
   assert.equal(isValidPostgresConnectionString(''), false);
   assert.equal(isValidPostgresConnectionString('http://localhost:5432'), false);
   assert.equal(
@@ -26,6 +29,40 @@ test('Supabase Postgres connection validation and local fallback defaults', () =
     isValidPostgresConnectionString('postgres://postgres.proj:secret@aws-0-eu-west-2.pooler.supabase.com:6543/postgres'),
     true
   );
+
+  // Passwords containing unencoded '/', '?', '#', ':', '[', ']', '@' must be safely percent-encoded
+  // so postgres.js does not truncate the authority before '@host'.
+  const rawUri =
+    '"postgresql://postgres.projref:[Jk.SPyk/5r?Zf#M:G@1]@aws-0-eu-west-2.pooler.supabase.com:6543/postgres?sslmode=require"';
+  const normalized = normalizePostgresConnectionString(rawUri);
+  const parsed = new URL(normalized);
+  assert.equal(parsed.hostname, 'aws-0-eu-west-2.pooler.supabase.com');
+  assert.equal(parsed.port, '6543');
+  assert.equal(parsed.pathname, '/postgres');
+  assert.equal(parsed.username, 'postgres.projref');
+  assert.equal(decodeURIComponent(parsed.password), '[Jk.SPyk/5r?Zf#M:G@1]');
+  assert.equal(parsed.searchParams.get('sslmode'), 'require');
+
+  const candidates = extractPostgresPasswordCandidates(rawUri);
+  assert.deepEqual(candidates, ['[Jk.SPyk/5r?Zf#M:G@1]', 'Jk.SPyk/5r?Zf#M:G@1']);
+
+  // Already-encoded URIs remain unchanged
+  const alreadyEncoded =
+    'postgresql://postgres.projref:abc%2Fdef@aws-0-eu-west-2.pooler.supabase.com:6543/postgres';
+  assert.equal(normalizePostgresConnectionString(alreadyEncoded), alreadyEncoded);
+  assert.deepEqual(extractPostgresPasswordCandidates(alreadyEncoded), ['abc%2Fdef', 'abc/def']);
+
+  // formatDatabaseError unwraps nested Drizzle causes and redacts credentials
+  const simulatedErr = Object.assign(new Error('Failed query: insert into "accounts"'), {
+    cause: Object.assign(
+      new Error('getaddrinfo ENOTFOUND postgres.projref:supersecretpass'),
+      { code: 'ENOTFOUND' }
+    ),
+  });
+  const formatted = formatDatabaseError(simulatedErr);
+  assert.equal(formatted.includes('supersecretpass'), false);
+  assert.equal(formatted.includes('[ENOTFOUND]'), true);
+
   assert.equal(isSupabasePostgresConfigured(), false);
   assert.equal(isSupabaseAdminConfigured(), false);
 });
@@ -143,12 +180,112 @@ test('Official vs Private server endpoints, stats storageMode, and Supabase OAut
     };
     assert.equal(officialStats.stats.storageMode, 'Local Vault Fallback (Official)');
 
-    // 3. Official /api/auth/supabase returns 503 when Supabase Admin env is unset
+    // 3. Official /api/auth/supabase and /api/auth/supabase/start return 503 when Supabase Admin env is unset
     const sbOfficialRes = await fetch(`${baseUrl}/api/auth/supabase`, {
       method: 'POST',
       headers: { Authorization: 'Bearer dummy-token' },
     });
     assert.equal(sbOfficialRes.status, 503);
+
+    const sbStartUnconfiguredRes = await fetch(`${baseUrl}/api/auth/supabase/start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ provider: 'google' }),
+    });
+    assert.equal(sbStartUnconfiguredRes.status, 503);
+
+    // 3b. With Supabase env configured temporarily, start/callback/claim enforce PKCE, pollSecret, and safe HTML
+    const prevUrl = process.env.SUPABASE_URL;
+    const prevSecret = process.env.SUPABASE_SECRET_KEY;
+    const prevAppUrl = process.env.APP_URL;
+    process.env.SUPABASE_URL = 'https://example.supabase.co';
+    process.env.SUPABASE_SECRET_KEY = 'sb_secret_unit_test_only';
+    process.env.APP_URL = 'https://app.example.run.app';
+    try {
+      const startRes = await fetch(`${baseUrl}/api/auth/supabase/start`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ provider: 'google' }),
+      });
+      assert.equal(startRes.status, 200);
+      const started = (await startRes.json()) as {
+        ok: boolean;
+        attemptId: string;
+        pollSecret: string;
+        authorizeUrl: string;
+        callbackUrl: string;
+      };
+      assert.equal(started.ok, true);
+      assert.ok(started.attemptId.length >= 32);
+      assert.ok(started.pollSecret.length >= 32);
+      assert.equal(started.callbackUrl, 'https://app.example.run.app/auth/supabase-callback');
+      const authParsed = new URL(started.authorizeUrl);
+      assert.equal(authParsed.origin, 'https://example.supabase.co');
+      assert.equal(authParsed.pathname, '/auth/v1/authorize');
+      assert.equal(authParsed.searchParams.get('provider'), 'google');
+      assert.equal(authParsed.searchParams.get('code_challenge_method'), 's256');
+      assert.ok(authParsed.searchParams.get('code_challenge'));
+      assert.equal(
+        authParsed.searchParams.get('redirect_to'),
+        `https://app.example.run.app/auth/supabase-callback?attempt=${started.attemptId}`
+      );
+
+      // Wrong pollSecret is rejected (403)
+      const badClaim = await fetch(`${baseUrl}/api/auth/supabase/claim`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ attemptId: started.attemptId, pollSecret: 'wrong-secret' }),
+      });
+      assert.equal(badClaim.status, 403);
+
+      // Valid pollSecret returns pending before callback
+      const pendingClaim = await fetch(`${baseUrl}/api/auth/supabase/claim`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ attemptId: started.attemptId, pollSecret: started.pollSecret }),
+      });
+      assert.equal(pendingClaim.status, 200);
+      const pendingData = (await pendingClaim.json()) as { ok: boolean; status: string };
+      assert.equal(pendingData.ok, true);
+      assert.equal(pendingData.status, 'pending');
+
+      // Error callback marks attempt as error and returns safe HTML without secrets
+      const cbRes = await fetch(
+        `${baseUrl}/auth/supabase-callback?attempt=${encodeURIComponent(started.attemptId)}&error=access_denied&error_description=Cancelled`
+      );
+      assert.equal(cbRes.status, 200);
+      const cbHtml = await cbRes.text();
+      assert.ok(cbHtml.includes('PIXABYTE_SUPABASE_OAUTH_DONE'));
+      assert.equal(cbHtml.includes(started.pollSecret), false);
+      assert.equal(cbHtml.includes('sb_secret_unit_test_only'), false);
+
+      // Claiming after error returns error once and deletes the single-use attempt
+      const errClaim = await fetch(`${baseUrl}/api/auth/supabase/claim`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ attemptId: started.attemptId, pollSecret: started.pollSecret }),
+      });
+      assert.equal(errClaim.status, 200);
+      const errData = (await errClaim.json()) as { ok: boolean; status: string; message: string };
+      assert.equal(errData.ok, false);
+      assert.equal(errData.status, 'error');
+      assert.equal(errData.message, 'Cancelled');
+
+      // Second claim is rejected as expired (single-use)
+      const secondClaim = await fetch(`${baseUrl}/api/auth/supabase/claim`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ attemptId: started.attemptId, pollSecret: started.pollSecret }),
+      });
+      assert.equal(secondClaim.status, 404);
+    } finally {
+      if (prevUrl === undefined) delete process.env.SUPABASE_URL;
+      else process.env.SUPABASE_URL = prevUrl;
+      if (prevSecret === undefined) delete process.env.SUPABASE_SECRET_KEY;
+      else process.env.SUPABASE_SECRET_KEY = prevSecret;
+      if (prevAppUrl === undefined) delete process.env.APP_URL;
+      else process.env.APP_URL = prevAppUrl;
+    }
 
     // 4. Create a Private Hosted Server and confirm it remains isolated from Supabase OAuth
     const createPrivateRes = await fetch(`${baseUrl}/api/servers/create`, {
@@ -178,6 +315,16 @@ test('Official vs Private server endpoints, stats storageMode, and Supabase OAut
       },
     });
     assert.equal(sbPrivateRes.status, 400);
+
+    const sbPrivateStartRes = await fetch(`${baseUrl}/api/auth/supabase/start`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-server-id': createdPrivate.serverInfo.serverId,
+      },
+      body: JSON.stringify({ provider: 'google' }),
+    });
+    assert.equal(sbPrivateStartRes.status, 400);
 
     const privateStatsRes = await fetch(`${baseUrl}/api/server/stats`, {
       headers: {
