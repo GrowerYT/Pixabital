@@ -35,13 +35,13 @@ import {
 } from './wearableSciFiArmorArt.ts';
 
 export const DRAGON_BONE_WINGS_IMG_SRC =
-  '/assets/aistudio/file_000000004b548246aa191527fbd08976_acc22d5c.png';
+  './assets/aistudio/file_000000004b548246aa191527fbd08976_acc22d5c.png';
 export const ANGEL_WINGS_IMG_SRC =
-  '/assets/aistudio/file_00000000904c8246942f849980a90b5a_35e504cc.png';
+  './assets/aistudio/file_00000000904c8246942f849980a90b5a_35e504cc.png';
 export const DEVIL_WINGS_IMG_SRC =
-  '/assets/aistudio/file_0000000006648246be1aba4f12c834a7_d3f5eff8.png';
+  './assets/aistudio/file_0000000006648246be1aba4f12c834a7_d3f5eff8.png';
 export const LEGENDARY_STELLAR_WINGS_IMG_SRC =
-  '/assets/aistudio/file_0000000091648246a7437da3078d29c7_2becede5.png';
+  './assets/aistudio/file_0000000091648246a7437da3078d29c7_2becede5.png';
 
 export interface DragonBoneWingFrameCoords {
   left: { sx: number; sy: number; sw: number; sh: number; ballX: number; ballY: number };

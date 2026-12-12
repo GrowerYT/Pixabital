@@ -1,6 +1,7 @@
 import React, { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import {
   Backpack,
+  Home,
   Menu,
   MessageSquare,
   Shield,
@@ -84,6 +85,8 @@ import {
 } from './hud/topHudReactiveValues.ts';
 import { RoleBadgeIcon } from './hud/RoleBadgeIcon.tsx';
 import { TileInspectModal } from './hud/TileInspectModal.tsx';
+import { isHomeworldV2 } from '../game/homeworld.ts';
+import type { WorldState } from '../game/worldGen.ts';
 import type { SystemLogEntry } from '../App.tsx';
 
 const AdminPanel = lazy(() =>
@@ -121,6 +124,8 @@ interface GameHudProps {
   worldHasFishArchiveExpansion?: boolean;
   vaultboxPlacementActive?: boolean;
   fishArchivePlacementActive?: boolean;
+  matteragenRelocateActive?: boolean;
+  currentWorld?: WorldState | null;
   playerCount: number;
   coords: { tx: number; ty: number };
   gems: number;
@@ -230,6 +235,11 @@ interface GameHudProps {
   onCancelWorldCoreVaultboxPlacement?: () => void;
   onStartWorldCoreFishArchivePlacement?: () => void;
   onCancelWorldCoreFishArchivePlacement?: () => void;
+  onOpenHomeworldOverview?: () => void;
+  onOpenReservoir?: () => void;
+  onInspectTileCoords?: (tx: number, ty: number) => void;
+  onStartMatteragenRelocatePick?: (tx: number, ty: number) => void;
+  onCancelMatteragenRelocate?: () => void;
   onEnterMyWorld?: () => void;
   onTrashInventoryItem?: (opts: {
     itemId: number;
@@ -522,6 +532,8 @@ export const GameHud: React.FC<GameHudProps> = ({
   worldHasFishArchiveExpansion = false,
   vaultboxPlacementActive = false,
   fishArchivePlacementActive = false,
+  matteragenRelocateActive = false,
+  currentWorld = null,
   playerCount,
   coords,
   gems,
@@ -615,6 +627,11 @@ export const GameHud: React.FC<GameHudProps> = ({
   onCancelWorldCoreVaultboxPlacement,
   onStartWorldCoreFishArchivePlacement,
   onCancelWorldCoreFishArchivePlacement,
+  onOpenHomeworldOverview,
+  onOpenReservoir,
+  onInspectTileCoords,
+  onStartMatteragenRelocatePick,
+  onCancelMatteragenRelocate,
   onEnterMyWorld,
   onTrashInventoryItem: _onTrashInventoryItem,
   onDropInventoryItem,
@@ -1132,6 +1149,28 @@ export const GameHud: React.FC<GameHudProps> = ({
             </button>
           )}
 
+          {/* Owner-Only Homeworld Overview Shortcut (opens directly from anywhere inside own v2 Homeworld) */}
+          {currentWorld &&
+            isHomeworldV2(currentWorld) &&
+            (currentWorld.worldLock?.ownerId === playerId || (role === 'admin' && adminWorldEdit)) &&
+            onOpenHomeworldOverview && (
+              <button
+                type="button"
+                tabIndex={-1}
+                data-testid="homeworld-owner-shortcut-btn"
+                aria-label="Open Homeworld Overview"
+                title="Homeworld Overview & Upgrades"
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  onOpenHomeworldOverview();
+                }}
+                className="pixel-box !rounded-[8px] h-7 sm:h-8 px-2 flex items-center gap-1 text-[#fde68a] hover:text-[#ffffff] !border-[#f5b942]/75 cursor-pointer shrink-0"
+              >
+                <Home className="w-3.5 h-3.5 text-[#f5b942] shrink-0" />
+                <span className="hidden sm:inline font-pixel text-[10px]">HOMEWORLD</span>
+              </button>
+            )}
+
           {/* Upper-Right Minimal Zoom Icon & Continuous Drag Bar */}
           <div
             ref={zoomContainerRef}
@@ -1318,7 +1357,7 @@ export const GameHud: React.FC<GameHudProps> = ({
             data-testid="nexus-first-login-nudge"
             className="pixel-box px-3.5 py-1.5 text-[11px] font-bold text-[#ecf6ff] text-center max-w-[92vw]"
           >
-            Welcome to NEXUS! Head East (→) to the Realm Steward Deck to conjure your 50×40 personal world and open your Starter Supply Lootbox!
+            Welcome to NEXUS! Head East (→) to the Realm Steward Deck to conjure your expandable Homeworld Sanctuary and open your Starter Supply Lootbox!
           </div>
         )}
         {!isMacroFishing && liveBuffs.length > 0 && (
@@ -1402,8 +1441,12 @@ export const GameHud: React.FC<GameHudProps> = ({
           onRefreshWorlds={onRefreshWorlds}
           onJoinWorld={onJoinWorld}
           onCreateWorld={onCreateWorld}
+          currentWorld={currentWorld}
           onStartWorldCoreVaultboxPlacement={onStartWorldCoreVaultboxPlacement}
           onStartWorldCoreFishArchivePlacement={onStartWorldCoreFishArchivePlacement}
+          onOpenReservoir={onOpenReservoir}
+          onInspectTileCoords={onInspectTileCoords}
+          onStartMatteragenRelocatePick={onStartMatteragenRelocatePick}
           onOpenExchange={() => {
             onDismissInspect();
             onExchangeAction({ action: 'list' });
@@ -2135,7 +2178,9 @@ export const GameHud: React.FC<GameHudProps> = ({
           className="pointer-events-auto fixed top-16 left-1/2 -translate-x-1/2 z-30 pixel-box px-3.5 py-2 flex items-center gap-3 !border-[#34d399] shadow-lg"
         >
           <span className="text-xs font-bold text-[#6ee7b7]">
-            Tap any highlighted green tile within 5 tiles of WorldCore to place Vaultbox
+            {currentWorld && isHomeworldV2(currentWorld)
+              ? 'Tap any highlighted green tile inside your Homeworld building area to place Vaultbox'
+              : 'Tap any highlighted green tile within 5 tiles of WorldCore to place Vaultbox'}
           </span>
           <button
             type="button"
@@ -2155,12 +2200,34 @@ export const GameHud: React.FC<GameHudProps> = ({
           className="pointer-events-auto fixed top-16 left-1/2 -translate-x-1/2 z-30 pixel-box px-3.5 py-2 flex items-center gap-3 !border-[#22d3ee] shadow-lg"
         >
           <span className="text-xs font-bold text-[#67e8f9]">
-            Tap any highlighted cyan tile within 5 tiles of WorldCore to place Fish Archive
+            {currentWorld && isHomeworldV2(currentWorld)
+              ? 'Tap any highlighted cyan tile inside your Homeworld building area to place Fish Archive'
+              : 'Tap any highlighted cyan tile within 5 tiles of WorldCore to place Fish Archive'}
           </span>
           <button
             type="button"
             data-testid="fish-archive-placement-cancel"
             onClick={() => onCancelWorldCoreFishArchivePlacement?.()}
+            className="pixel-btn pixel-btn-danger !py-1 !px-2.5 !text-[10px] shrink-0"
+          >
+            Cancel
+          </button>
+        </div>
+      )}
+
+      {/* Matteragen Atomic Relocation Interactive Prompt */}
+      {matteragenRelocateActive && (
+        <div
+          data-testid="matteragen-relocate-banner"
+          className="pointer-events-auto fixed top-16 left-1/2 -translate-x-1/2 z-30 pixel-box px-3.5 py-2 flex items-center gap-3 !border-[#2dd4bf] shadow-lg"
+        >
+          <span className="text-xs font-bold text-[#5eead4]">
+            Tap any highlighted emerald tile to relocate Matteragen (preserves all upgrades)
+          </span>
+          <button
+            type="button"
+            data-testid="matteragen-relocate-cancel"
+            onClick={() => onCancelMatteragenRelocate?.()}
             className="pixel-btn pixel-btn-danger !py-1 !px-2.5 !text-[10px] shrink-0"
           >
             Cancel

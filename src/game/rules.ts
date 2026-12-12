@@ -33,6 +33,15 @@ import {
   resolveDatasetLevelRequirement,
   type DatasetProgressionCurve,
 } from './config.ts';
+import {
+  countActivePlowedPlots,
+  getFertilityLevelSpec,
+  isHomeworldSanctuaryHeadroom,
+  isHomeworldSanctuaryTile,
+  isHomeworldV2,
+  isInHomeworldBuildArea,
+  isWaterReservoirAt,
+} from './homeworld.ts';
 
 export interface PlayerContext {
   id: string;
@@ -368,13 +377,20 @@ export function canPlaceWorldCoreVaultbox(
   if (tx === core.x && ty === core.y) {
     return { ok: false, reason: 'Cannot place Vaultbox directly on top of the WorldCore.' };
   }
-  if (!isWithinWorldCoreRadius(world, tx, ty, VAULTBOX_PLACEMENT_RADIUS)) {
+  if (isHomeworldV2(world)) {
+    if (!isInHomeworldBuildArea(world, tx, ty)) {
+      return {
+        ok: false,
+        reason: 'Vaultbox must be placed inside the Homeworld building area (east of the Sanctuary & Reservoir).',
+      };
+    }
+  } else if (!isWithinWorldCoreRadius(world, tx, ty, VAULTBOX_PLACEMENT_RADIUS)) {
     return {
       ok: false,
       reason: `Vaultbox must be placed within a ${VAULTBOX_PLACEMENT_RADIUS}-tile radius of the WorldCore.`,
     };
   }
-  if (getEntrancePortalAt(world, tx, ty) || getMarketStandAt(world, tx, ty) || getRiftTerminalAt(world, tx, ty) || getPixobyteDigichangeAt(world, tx, ty)) {
+  if (getEntrancePortalAt(world, tx, ty) || getMarketStandAt(world, tx, ty) || getRiftTerminalAt(world, tx, ty) || getPixobyteDigichangeAt(world, tx, ty) || isWaterReservoirAt(world, tx, ty)) {
     return { ok: false, reason: 'Cannot place Vaultbox over a Portal or special world structure.' };
   }
   if (isIndestructiblePregenTile(world, tx, ty)) {
@@ -414,13 +430,20 @@ export function canPlaceWorldCoreFishArchive(
   if (tx === core.x && ty === core.y) {
     return { ok: false, reason: 'Cannot place Fish Archive directly on top of the WorldCore.' };
   }
-  if (!isWithinWorldCoreRadius(world, tx, ty, FISH_ARCHIVE_PLACEMENT_RADIUS)) {
+  if (isHomeworldV2(world)) {
+    if (!isInHomeworldBuildArea(world, tx, ty)) {
+      return {
+        ok: false,
+        reason: 'Fish Archive must be placed inside the Homeworld building area (east of the Sanctuary & Reservoir).',
+      };
+    }
+  } else if (!isWithinWorldCoreRadius(world, tx, ty, FISH_ARCHIVE_PLACEMENT_RADIUS)) {
     return {
       ok: false,
       reason: `Fish Archive must be placed within a ${FISH_ARCHIVE_PLACEMENT_RADIUS}-tile radius of the WorldCore.`,
     };
   }
-  if (getEntrancePortalAt(world, tx, ty) || getMarketStandAt(world, tx, ty) || getRiftTerminalAt(world, tx, ty) || getPixobyteDigichangeAt(world, tx, ty)) {
+  if (getEntrancePortalAt(world, tx, ty) || getMarketStandAt(world, tx, ty) || getRiftTerminalAt(world, tx, ty) || getPixobyteDigichangeAt(world, tx, ty) || isWaterReservoirAt(world, tx, ty)) {
     return { ok: false, reason: 'Cannot place Fish Archive over a Portal or special world structure.' };
   }
   if (isIndestructiblePregenTile(world, tx, ty)) {
@@ -438,6 +461,9 @@ export function canPlaceWorldCoreFishArchive(
 
 export function isIndestructiblePregenTile(world: WorldState, tx: number, ty: number): boolean {
   if (!world.isPersonalRealm) return false;
+  if (isHomeworldV2(world)) {
+    return isHomeworldSanctuaryTile(world, tx, ty);
+  }
   const sx = world.spawnX;
   const sy = world.spawnY; // 19 (groundY = 20)
   // Lower 5-wide Starting Platform at groundY (sy + 1)
@@ -471,7 +497,7 @@ export function canPlowTile(
   if (!inBoundsWorld(world, tx, ty)) return { ok: false, reason: 'Out of world bounds.' };
   if (isBedrockRowWorld(world, ty)) return { ok: false, reason: 'Cannot plow bedrock.' };
   if (!adminEdit && isIndestructiblePregenTile(world, tx, ty)) {
-    return { ok: false, reason: 'Pregenerated foundation is indestructible.' };
+    return { ok: false, reason: 'Homeworld Sanctuary & Reservoir footprint is protected.' };
   }
   if (!isWithinReach(player, tx, ty, reachTiles)) return { ok: false, reason: 'Target out of reach.' };
   if (!adminEdit && !hasEditPermission(world, player.id, tx, ty, 'build')) {
@@ -489,6 +515,16 @@ export function canPlowTile(
     const aboveIdx = tileIndexIn(world, tx, ty - 1);
     if (world.fg[aboveIdx] !== ITEM_IDS.AIR || world.plants[`${tx},${ty - 1}`]) {
       return { ok: false, reason: 'Clear the tile above Dirt Soil before plowing.' };
+    }
+  }
+  if (!adminEdit && isHomeworldV2(world)) {
+    const fertSpec = getFertilityLevelSpec(world.fertilityLevel ?? 1);
+    const currentPlowed = countActivePlowedPlots(world);
+    if (currentPlowed >= fertSpec.maxPlowedPlots) {
+      return {
+        ok: false,
+        reason: `Ground Fertility Lv.${fertSpec.level} limit reached (${currentPlowed}/${fertSpec.maxPlowedPlots} plowed plots). Upgrade Land Farmability in the Homeworld Console.`,
+      };
     }
   }
   return { ok: true };
@@ -671,7 +707,10 @@ export function canPlaceTile(
     return { ok: false, reason: 'Cannot build on bedrock.' };
   }
   if (!adminEdit && isIndestructiblePregenTile(world, tx, ty)) {
-    return { ok: false, reason: 'Pregenerated foundation space is protected.' };
+    return { ok: false, reason: 'Homeworld Sanctuary & Reservoir footprint is protected.' };
+  }
+  if (!adminEdit && isHomeworldSanctuaryHeadroom(world, tx, ty)) {
+    return { ok: false, reason: 'Homeworld Sanctuary & Reservoir reserved space cannot be built over.' };
   }
   if (!adminEdit && getEntrancePortalAt(world, tx, ty)) {
     return { ok: false, reason: '1×2 Entrance Portal space is protected.' };

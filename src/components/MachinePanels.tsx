@@ -20,6 +20,12 @@ import {
   isFishItem,
 } from '../game/fishing.ts';
 import { RedGemIcon } from './RedGemIcon.tsx';
+import {
+  ATM_POWER_MILLI_UNITS,
+  formatPowerUnits,
+  getProviderStatus,
+  type HomeworldPowerSummary,
+} from '../game/homeworld.ts';
 
 function formatMachineClock(totalMs: number): string {
   const secs = Math.max(0, Math.ceil(totalMs / 1000));
@@ -620,6 +626,7 @@ interface AtmPanelProps {
   atm: AtmMachineRecord;
   nowMs: number;
   canManage?: boolean;
+  powerSummary?: HomeworldPowerSummary | null;
   onToggleActive?: (active: boolean) => void;
 }
 
@@ -627,16 +634,19 @@ export const AtmPanel: React.FC<AtmPanelProps> = ({
   atm,
   nowMs,
   canManage = false,
+  powerSummary = null,
   onToggleActive,
 }) => {
   const intervalMs = Math.max(1, atm.intervalMs || 30 * 60 * 1000);
-  const lastMs = atm.lastHarvestMs || atm.placedAtMs || nowMs;
-  const elapsedMs = Math.max(0, nowMs - lastMs);
-  const remSec = Math.max(0, Math.ceil((intervalMs - elapsedMs) / 1000));
+  const status = getProviderStatus(atm);
+  const lastMs = atm.cycleStartedAtMs || atm.lastHarvestMs || atm.placedAtMs || nowMs;
+  const elapsedMs = status === 'active' ? Math.max(0, nowMs - lastMs) : 0;
+  const remSec = status === 'active' ? Math.max(0, Math.ceil((intervalMs - elapsedMs) / 1000)) : Math.ceil(intervalMs / 1000);
   const remMin = Math.floor(remSec / 60);
   const remS = remSec % 60;
-  const pct = Math.min(100, Math.round((elapsedMs / intervalMs) * 100));
-  const isInactive = atm.active === false;
+  const pct = status === 'ready' ? 100 : status === 'active' ? Math.min(100, Math.round((elapsedMs / intervalMs) * 100)) : 0;
+  const hasEnoughPower = !powerSummary || powerSummary.availableMilliUnits >= ATM_POWER_MILLI_UNITS;
+  const atmCostLabel = formatPowerUnits(ATM_POWER_MILLI_UNITS);
 
   return (
     <div data-testid="atm-panel" className="border-t border-[#2c537e]/60 pt-2 flex flex-col gap-2">
@@ -646,29 +656,40 @@ export const AtmPanel: React.FC<AtmPanelProps> = ({
           <span>ATM Machine</span>
         </div>
         <span
-          className={`px-1.5 py-0.5 rounded-[6px] border text-[9px] font-mono-num font-bold ${
-            isInactive
+          data-testid="atm-status-badge"
+          className={`px-1.5 py-0.5 rounded-[6px] border text-[9px] font-mono-num font-bold uppercase ${
+            status === 'idle'
               ? 'bg-[#3b0b12]/80 border-[#f87171]/60 text-[#fca5a5]'
-              : atm.isReady
+              : status === 'ready'
                 ? 'bg-[#052e16]/80 border-[#34d399]/65 text-[#6ee7b7]'
                 : 'bg-[#082c4f]/80 border-[#38bdf8]/55 text-[#7dd3fc]'
           }`}
         >
-          {isInactive ? 'INACTIVE' : atm.isReady ? 'DONE / READY' : 'IN PROGRESS'}
+          {status === 'idle' ? 'IDLE' : status === 'ready' ? 'READY' : 'ACTIVE'}
         </span>
       </div>
-      <div className="text-[10px] text-[#96b7d8]">
-        Generates 5–125 Gems every 30m–90m.
-      </div>
-      {isInactive ? (
-        <div className="rounded-[8px] bg-[#2a0a10]/85 border border-[#f87171]/60 p-2 text-[11px] font-bold text-[#fca5a5]">
-          Standby Mode — Screen Offline. Power ON to resume minting.
-        </div>
-      ) : atm.isReady ? (
-        <div className="rounded-[8px] bg-[#052e16]/80 border border-[#34d399]/70 p-2 flex items-center justify-between gap-2">
-          <span className="font-pixel text-[10px] text-[#6ee7b7]">
-            READY! PUNCH ATM TO COLLECT!
+      <div className="flex items-center justify-between text-[10px] text-[#96b7d8] font-mono-num">
+        <span>Draw: {atmCostLabel} U · 5–125 Gems</span>
+        {powerSummary && (
+          <span className={hasEnoughPower ? 'text-[#7dd3fc] font-bold' : 'text-[#fca5a5] font-bold'}>
+            Free: {formatPowerUnits(powerSummary.availableMilliUnits)} U
           </span>
+        )}
+      </div>
+      {status === 'idle' ? (
+        <div className="rounded-[8px] bg-[#2a0a10]/85 border border-[#f87171]/60 p-2 text-[11px] font-bold text-[#fca5a5]">
+          Standby Mode — Activate to run one mint cycle ({atmCostLabel} U reserved while active).
+        </div>
+      ) : status === 'ready' ? (
+        <div className="rounded-[8px] bg-[#052e16]/80 border border-[#34d399]/70 p-2 flex items-center justify-between gap-2">
+          <div className="min-w-0">
+            <div className="font-pixel text-[10px] text-[#6ee7b7]">
+              READY! PUNCH ATM TO COLLECT
+            </div>
+            <div className="text-[10px] text-[#96b7d8]">
+              Power released · Returns to Idle on collect
+            </div>
+          </div>
           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[6px] bg-[#3b2506]/80 border border-[#f5b942]/55 text-xs font-mono-num font-bold text-[#fde68a] shrink-0">
             <RedGemIcon className="w-3.5 h-3.5 shrink-0" />
             <span>+{formatHudNumber(atm.storedGems)}</span>
@@ -687,17 +708,24 @@ export const AtmPanel: React.FC<AtmPanelProps> = ({
           </div>
         </div>
       )}
-      {canManage && onToggleActive && (
+      {canManage && onToggleActive && status !== 'ready' && (
         <button
           type="button"
           data-testid="atm-power-toggle"
-          onClick={() => onToggleActive(isInactive)}
-          className={`pixel-btn w-full !py-1.5 !text-[10px] gap-1.5 ${
-            isInactive ? 'pixel-btn-emerald' : 'pixel-btn-primary'
+          disabled={status === 'idle' && !hasEnoughPower}
+          onClick={() => onToggleActive(status === 'idle')}
+          className={`pixel-btn w-full disabled:opacity-45 !py-1.5 !text-[10px] gap-1.5 ${
+            status === 'idle' ? 'pixel-btn-emerald' : 'pixel-btn-primary'
           }`}
         >
           <Power className="w-3.5 h-3.5" />
-          <span>{isInactive ? 'Power ON (Resume Minting)' : 'Switch to Inactive Standby'}</span>
+          <span>
+            {status === 'idle'
+              ? hasEnoughPower
+                ? `Activate Cycle (-${atmCostLabel} U)`
+                : `Insufficient Power (Need ${atmCostLabel} U)`
+              : `Deactivate to Idle (+${atmCostLabel} U)`}
+          </span>
         </button>
       )}
     </div>

@@ -75,7 +75,7 @@ test('All placeable signs are walkthrough (collision: none) while remaining plac
   }
 });
 
-test('NEXUS Compact Cosmic Hub spawns Main Concourse Deck with Categorized NPC Wings & Upper Terminal Loft', () => {
+test('NEXUS Minimalist Single-Deck Promenade spawns streamlined left-to-right NPC & Terminal flow without upper loft', () => {
   const nexus = generateWorld('NEXUS');
   assert.equal(nexus.width, 100);
   assert.equal(nexus.height, 60);
@@ -83,49 +83,50 @@ test('NEXUS Compact Cosmic Hub spawns Main Concourse Deck with Categorized NPC W
   assert.equal(nexus.spawnY, 29);
   assert.equal(nexus.nexusLayoutVersion, NEXUS_LAYOUT_VERSION);
 
-  // Center Arrival Core: Entrance Portal (50, 29), Gateway Airlock Door (52, 29), and directional WOODEN_SIGN blocks
+  // Single flat promenade deck (x = 32..68, y = 30), clean outer airlock frames, zero bounce pads
+  assert.equal(nexus.fg[tileIndexIn(nexus, 32, 30)], ITEM_IDS.SCIFI_AIRLOCK_FRAME);
+  assert.equal(nexus.fg[tileIndexIn(nexus, 68, 30)], ITEM_IDS.SCIFI_AIRLOCK_FRAME);
+  assert.equal(nexus.fg[tileIndexIn(nexus, 31, 30)], ITEM_IDS.AIR);
+  assert.equal(nexus.fg[tileIndexIn(nexus, 69, 30)], ITEM_IDS.AIR);
+  for (let x = 32; x <= 68; x++) {
+    assert.notEqual(nexus.fg[tileIndexIn(nexus, x, 30)], ITEM_IDS.BOUNCE_PAD);
+    assert.equal(nexus.fg[tileIndexIn(nexus, x, 24)], ITEM_IDS.AIR, 'Upper loft must be completely removed');
+  }
+
+  // Zero wooden signs anywhere in minimalist NEXUS
+  assert.deepEqual(nexus.signs, {});
+
+  // Center Arrival Core: Entrance Portal (50, 29), Gateway Airlock Door (52, 29)
   assert.equal(nexus.fg[tileIndexIn(nexus, 50, 29)], ITEM_IDS.ENTRANCE_PORTAL);
   assert.equal(nexus.bg[tileIndexIn(nexus, 52, 29)], ITEM_IDS.SCIFI_AIRLOCK_DOOR);
   assert.equal(nexus.fg[tileIndexIn(nexus, 52, 29)], ITEM_IDS.AIR);
-  assert.equal(nexus.fg[tileIndexIn(nexus, 47, 29)], ITEM_IDS.WOODEN_SIGN);
-  assert.equal(nexus.fg[tileIndexIn(nexus, 53, 29)], ITEM_IDS.WOODEN_SIGN);
-  assert.equal(nexus.signs?.['47,29'], '← Fresh Greens');
-  assert.equal(nexus.signs?.['53,29'], 'Realm Steward →');
 
-  // Flanking Bounce Pads aligned directly below Upper Loft Hover Hatches
-  assert.equal(nexus.fg[tileIndexIn(nexus, 45, 30)], ITEM_IDS.BOUNCE_PAD);
-  assert.equal(nexus.fg[tileIndexIn(nexus, 55, 30)], ITEM_IDS.BOUNCE_PAD);
-  assert.equal(nexus.fg[tileIndexIn(nexus, 45, 24)], ITEM_IDS.SCIFI_HOVER_PLATFORM);
-  assert.equal(nexus.fg[tileIndexIn(nexus, 55, 24)], ITEM_IDS.SCIFI_HOVER_PLATFORM);
-
-  // West NPC Market Wing: Fresh Greens Vendor at (39, 29)
-  const greensAnchorX = 39;
+  // West Market Bay: Fresh Greens Vendor at (38, 29)
+  const greensAnchorX = 38;
   const greensAnchorY = 29;
   assert.equal(
     nexus.fg[tileIndexIn(nexus, greensAnchorX, greensAnchorY)],
     ITEM_IDS.GREENS_VENDOR_NPC,
-    'Fresh Greens Vendor NPC anchor should be at (39, 29) on the West Wing'
+    'Fresh Greens Vendor NPC anchor should be at (38, 29)'
   );
 
-  // East NPC Realm Wing: Realm Steward / Landlord NPC at (61, 29)
-  const landlordAnchorX = 61;
+  // Pixobyte Digichange 1x2 Background Terminal at (44, 28..29) on main deck
+  assert.equal(nexus.bg[tileIndexIn(nexus, 44, 28)], ITEM_IDS.PIXOBYTE_DIGICHANGE);
+  assert.equal(nexus.bg[tileIndexIn(nexus, 44, 29)], ITEM_IDS.PIXOBYTE_DIGICHANGE);
+
+  // East Realm Bay: Realm Steward / Landlord NPC at (58, 29)
+  const landlordAnchorX = 58;
   const landlordAnchorY = 29;
   assert.equal(
     nexus.fg[tileIndexIn(nexus, landlordAnchorX, landlordAnchorY)],
     ITEM_IDS.LANDLORD_NPC,
-    'Landlord NPC anchor should be at (61, 29) on the East Wing'
+    'Landlord NPC anchor should be at (58, 29)'
   );
 
-  // Upper Terminal Loft (y = 24): Return Gateway Door (50, 23), 1x2 Digichange (54, 22..23), Loft Sign (48, 23)
-  assert.equal(nexus.fg[tileIndexIn(nexus, 46, 23)], ITEM_IDS.AIR);
-  assert.equal(nexus.bg[tileIndexIn(nexus, 50, 23)], ITEM_IDS.SCIFI_AIRLOCK_DOOR);
-  assert.equal(nexus.fg[tileIndexIn(nexus, 50, 23)], ITEM_IDS.AIR);
-  assert.equal(nexus.bg[tileIndexIn(nexus, 54, 22)], ITEM_IDS.PIXOBYTE_DIGICHANGE);
-  assert.equal(nexus.bg[tileIndexIn(nexus, 54, 23)], ITEM_IDS.PIXOBYTE_DIGICHANGE);
-  assert.equal(nexus.fg[tileIndexIn(nexus, 48, 23)], ITEM_IDS.WOODEN_SIGN);
-  assert.equal(nexus.signs?.['48,23'], '↑ Trading Loft');
+  // Far-East Rift Gate Terminal NPC at (64, 29)
+  assert.equal(nexus.fg[tileIndexIn(nexus, 64, 29)], ITEM_IDS.RIFT_TERMINAL_NPC);
 
-  // Verify 3x2 market stand hitboxes on West and East wings
+  // Verify 3x2 market stand hitboxes on West and East bays
   for (let dy = -1; dy <= 0; dy++) {
     for (let dx = -1; dx <= 1; dx++) {
       const lStand = getMarketStandAt(nexus, landlordAnchorX + dx, landlordAnchorY + dy);
@@ -774,15 +775,15 @@ test('35-DB Crop Rebalance, 1x2 Pixobyte Digichange Background Terminal in NEXUS
     [16, 36, 80, 172, 400, 1015]
   );
 
-  // 3. Verify 1x2 Pixobyte Digichange background terminal placement on Upper Terminal Loft in NEXUS
+  // 3. Verify 1x2 Pixobyte Digichange background terminal placement on Main Promenade Deck in NEXUS
   const nexus = generateWorld('NEXUS');
-  const digiLoftTop = getPixobyteDigichangeAt(nexus, 54, 22);
-  const digiLoftBot = getPixobyteDigichangeAt(nexus, 54, 23);
-  assert.ok(digiLoftTop && digiLoftBot, 'Pixobyte Digichange 1x2 should exist at x=54, y=22..23 on Upper Loft');
-  assert.equal(digiLoftTop.anchorX, 54);
-  assert.equal(digiLoftTop.topY, 22);
-  assert.equal(digiLoftTop.bottomY, 23);
-  assert.equal(digiLoftBot.bottomY, 23);
+  const digiMainTop = getPixobyteDigichangeAt(nexus, 44, 28);
+  const digiMainBot = getPixobyteDigichangeAt(nexus, 44, 29);
+  assert.ok(digiMainTop && digiMainBot, 'Pixobyte Digichange 1x2 should exist at x=44, y=28..29 on Main Promenade');
+  assert.equal(digiMainTop.anchorX, 44);
+  assert.equal(digiMainTop.topY, 28);
+  assert.equal(digiMainTop.bottomY, 29);
+  assert.equal(digiMainBot.bottomY, 29);
 
   // 4. Verify Pixostatic Market rate bounds around 1,325 DB midpoint (-29.5% floor = 935, +17.5% ceiling = 1,556)
   assert.equal(PIXOBYTE_BASE_RATE, 1325);

@@ -1,4 +1,5 @@
 import React from 'react';
+import { APP_NAME, APP_VERSION } from '../game/version.ts';
 
 interface LoadingScreenProps {
   title: string;
@@ -12,12 +13,12 @@ export const LoadingScreen: React.FC<LoadingScreenProps> = ({ title, subtitle })
       className="alteria-screen-enter fixed inset-0 z-40 h-dvh max-h-dvh overflow-hidden bg-[#060c22]/45 flex flex-col items-center justify-center px-3 sm:px-6 py-2.5 sm:py-4"
     >
       <div className="hub-modal-spring flex flex-col items-center justify-center gap-2.5 sm:gap-3.5 my-auto w-full max-w-[460px] max-h-full min-h-0">
-        {/* Alteria 1st-Screen Cosmic Crest & Outlined Font Artwork */}
+        {/* PixaByte Realms 1st-Screen Cosmic Crest & Outlined Font Artwork */}
         <svg
-          viewBox="0 0 560 112"
-          className="shrink-0 w-full max-w-[260px] sm:max-w-[450px] h-auto drop-shadow-[0_6px_18px_rgba(56,189,248,0.32)]"
+          viewBox="0 0 600 112"
+          className="shrink-0 w-full max-w-[260px] sm:max-w-[460px] h-auto drop-shadow-[0_6px_18px_rgba(56,189,248,0.32)]"
           role="img"
-          aria-label="Alteria Loading"
+          aria-label={`${APP_NAME} Loading`}
         >
           <defs>
             <linearGradient id="loadingCoreGrad" x1="0%" y1="0%" x2="100%" y2="100%">
@@ -33,7 +34,7 @@ export const LoadingScreen: React.FC<LoadingScreenProps> = ({ title, subtitle })
           </defs>
 
           {/* Cosmic Hex/Orbital Emblem */}
-          <g transform="translate(16, 14)">
+          <g transform="translate(14, 14)">
             <ellipse
               cx="40"
               cy="40"
@@ -62,21 +63,21 @@ export const LoadingScreen: React.FC<LoadingScreenProps> = ({ title, subtitle })
           </g>
 
           <text
-            x="108"
-            y="61"
+            x="102"
+            y="60"
             fill="url(#loadingTextGrad)"
             stroke="#060c22"
-            strokeWidth="9"
+            strokeWidth="8.5"
             paintOrder="stroke fill"
             fontFamily="'Silkscreen', 'Pixelify Sans', monospace"
             fontWeight="700"
-            fontSize="50"
-            letterSpacing="4"
+            fontSize="37"
+            letterSpacing="2"
           >
-            ALTERIA
+            PIXABYTE REALMS
           </text>
           <text
-            x="110"
+            x="104"
             y="88"
             fill="#a5f3fc"
             stroke="#060c22"
@@ -84,8 +85,8 @@ export const LoadingScreen: React.FC<LoadingScreenProps> = ({ title, subtitle })
             paintOrder="stroke fill"
             fontFamily="'Plus Jakarta Sans', sans-serif"
             fontWeight="800"
-            fontSize="12.5"
-            letterSpacing="2.4"
+            fontSize="12"
+            letterSpacing="2.2"
           >
             ORBITAL REALM UPLINK SYNCHRONIZATION
           </text>
@@ -94,7 +95,7 @@ export const LoadingScreen: React.FC<LoadingScreenProps> = ({ title, subtitle })
         <div className="alteria-login-box w-full max-w-[440px] p-5 sm:p-6 flex flex-col items-center gap-4">
           <div className="w-full flex items-center justify-between gap-2">
             <span className="text-[10px] font-pixel uppercase tracking-[0.18em] text-[#7dd3fc]">
-              Orbital Uplink Sync
+              {APP_NAME} · {APP_VERSION}
             </span>
             <span className="text-[10px] font-pixel uppercase tracking-[0.14em] text-[#a5f3fc]">
               Active Link

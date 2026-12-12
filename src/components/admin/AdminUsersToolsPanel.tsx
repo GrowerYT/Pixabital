@@ -26,6 +26,7 @@ import {
   X,
 } from 'lucide-react';
 import { CATALOG, getItemDef, type ItemDefinition } from '../../game/catalog.ts';
+import { apiFetch, getStoredAuthToken } from '../../lib/connectionMode.ts';
 import type {
   AdminPlayerProfile,
   UserRole,
@@ -299,8 +300,8 @@ export const AdminUsersToolsPanel: React.FC<AdminUsersToolsPanelProps> = ({
     setLoadingDirectory(true);
     setDirectoryError(null);
     try {
-      const token = localStorage.getItem('alteria_auth_token') ?? '';
-      const res = await fetch('/api/admin/users', {
+      const token = getStoredAuthToken();
+      const res = await apiFetch('/api/admin/users', {
         headers: token ? { Authorization: `Bearer ${token}` } : {},
       });
       const data = (await res.json()) as {
@@ -325,8 +326,8 @@ export const AdminUsersToolsPanel: React.FC<AdminUsersToolsPanelProps> = ({
       if (!targetId) return;
       setLoadingProfileDetail(true);
       try {
-        const token = localStorage.getItem('alteria_auth_token') ?? '';
-        const res = await fetch(`/api/admin/player-profile?id=${encodeURIComponent(targetId)}`, {
+        const token = getStoredAuthToken();
+        const res = await apiFetch(`/api/admin/player-profile?id=${encodeURIComponent(targetId)}`, {
           headers: token ? { Authorization: `Bearer ${token}` } : {},
         });
         const data = (await res.json()) as {

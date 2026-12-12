@@ -7,7 +7,7 @@ import { notifyExternalSpriteReady } from './textureOverrides.ts';
  */
 export const MATTERAGEN_SPRITE_ASSETS: Readonly<Record<number, string>> = {
   [ITEM_IDS.ATM_MACHINE]:
-    '/assets/aistudio/file_00000000c3888246b7f7a2536e8e7853_7cdc51c7.png',
+    './assets/aistudio/file_00000000c3888246b7f7a2536e8e7853_7cdc51c7.png',
 };
 
 export function isEnhancedGeneratorItem(itemId: number): boolean {

@@ -255,7 +255,7 @@ test('Wearables localize strictly to modular body parts and render attached to h
   }
 });
 
-test('Alteria Sci-Fi branding, removed TitleScreen bottom controls box, Starry Night backdrop, and complete BGM removal are configured', () => {
+test('PixaByte Realms Sci-Fi branding, removed TitleScreen bottom controls box, Starry Night backdrop, and complete BGM removal are configured', () => {
   const root = process.cwd();
   const indexHtml = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
   const titleScreen = fs.readFileSync(path.join(root, 'src/components/TitleScreen.tsx'), 'utf8');
@@ -264,8 +264,8 @@ test('Alteria Sci-Fi branding, removed TitleScreen bottom controls box, Starry N
   const engineSrc = fs.readFileSync(path.join(root, 'src/game/engine.ts'), 'utf8');
   const audioSrc = fs.readFileSync(path.join(root, 'src/game/audio.ts'), 'utf8');
 
-  assert.match(indexHtml, /Alteria — 2D-MMO Sandbox Platformer Concept/);
-  assert.match(titleScreen, /ALTERIA/);
+  assert.match(indexHtml, /PixaByte Realms — 2D-MMO Sandbox Platformer Concept/);
+  assert.match(titleScreen, /PIXABYTE REALMS/);
   assert.match(titleScreen, /2D-MMO SANDBOX PLATFORMER CONCEPT/i);
   assert.equal(titleScreen.includes('A/D or Arrows Move'), false, 'Bottom controls bar must be omitted from TitleScreen');
   assert.equal(titleScreen.includes('28-bit OST'), false, 'TitleScreen must not expose a 28-bit OST toggle button');

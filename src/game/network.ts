@@ -30,7 +30,11 @@ import type {
   RodHandlingQualityLevel,
   RodInstanceStats,
 } from './fishing.ts';
+import { isOfflineLocalMode, resolveApiUrl, resolveWsUrl } from '../lib/connectionMode.ts';
+import { localVirtualServer } from './offline/localVirtualServer.ts';
+import type { HostedAdminPermissions, ServerIdentityInfo } from './version.ts';
 
+export type { HostedAdminPermissions, ServerIdentityInfo };
 export type UserRole = 'player' | 'admin';
 
 export interface InventorySlot {
@@ -268,6 +272,7 @@ export interface AuthUserProfile {
   riftPermits?: Record<number, boolean>;
   fishingScore?: number;
   isTestingAccount?: boolean;
+  serverInfo?: ServerIdentityInfo;
 }
 
 export interface PublicPlayerProfile {
@@ -391,6 +396,19 @@ export interface TileActionPayloadMap {
     publicAccess?: boolean;
     addGuestName?: string;
     removeGuestId?: string;
+  };
+  homeworld_upgrade: {
+    track: 'world_size' | 'fertility' | 'power_capacity';
+  };
+  reservoir_upgrade: {
+    subtrack: 'capacity' | 'replenish';
+  };
+  matteragen_upgrade_track: {
+    track: 'cycle' | 'energetic' | 'yield';
+  };
+  matteragen_relocate: {
+    targetTx: number;
+    targetTy: number;
   };
 }
 
@@ -549,8 +567,12 @@ export type ClientMessagePayload =
     }
   | { type: 'upgrade_fishing_rod'; rodInstanceId: string }
   | { type: 'upgrade_matteragen'; tx: number; ty: number }
+  | { type: 'upgrade_matteragen_track'; tx: number; ty: number; track: 'cycle' | 'energetic' | 'yield' }
+  | { type: 'relocate_matteragen'; tx: number; ty: number; targetTx: number; targetTy: number }
   | { type: 'claim_matteragen'; tx: number; ty: number }
   | { type: 'toggle_generator_active'; kind: 'atm' | 'matteragen'; tx: number; ty: number; active: boolean }
+  | { type: 'homeworld_upgrade'; track: 'world_size' | 'fertility' | 'power_capacity' }
+  | { type: 'reservoir_upgrade'; subtrack: 'capacity' | 'replenish' }
   | { type: 'rift_action'; action: 'buy_permit' | 'buy_key' | 'enter_rift'; tier: 1 | 2 | 3 | 4 | 5 }
   | { type: 'unlock_worldcore_furnace' }
   | { type: 'unlock_worldcore_vaultbox'; tx: number; ty: number }
@@ -708,6 +730,7 @@ export type ServerMessage =
       riftPermits?: Record<number, boolean>;
       fishingScore?: number;
       isTestingAccount?: boolean;
+      serverInfo?: ServerIdentityInfo;
       gameConfig: GameConfig;
       exchange: ExchangeSnapshot;
       announcements?: import('./announcements.ts').GameAnnouncement[];
@@ -824,6 +847,7 @@ export type ServerMessage =
       riftPermits?: Record<number, boolean>;
       fishingScore?: number;
       isTestingAccount?: boolean;
+      serverInfo?: ServerIdentityInfo;
       notice?: string;
     }
   | {
@@ -837,6 +861,27 @@ export type ServerMessage =
     }
   | { type: 'player_profile'; profile: PublicPlayerProfile }
   | { type: 'world_xp_updated'; worldName: string; worldXp: number; worldLevel: number; coreTokens?: number; hasFurnaceExpansion?: boolean; hasVaultboxExpansion?: boolean; hasFishArchiveExpansion?: boolean }
+  | {
+      type: 'homeworld_state_updated';
+      worldName: string;
+      homeworldSchemaVersion: number;
+      sizeTier: number;
+      buildWidth: number;
+      buildHeight: number;
+      fertilityLevel: number;
+      powerCapacityLevel: number;
+      reservoir: import('./homeworld.ts').HomeworldReservoirState;
+      coreTokens?: number;
+      worldLevel?: number;
+      worldXp?: number;
+      revision: number;
+      notice?: string;
+    }
+  | {
+      type: 'world_resized';
+      world: WorldState;
+      notice?: string;
+    }
   | { type: 'world_scenery_updated'; worldName: string; sceneryTheme: WorldSceneryTheme; orbItemId?: number; appliedByName?: string }
   | { type: 'player_teleported'; tx: number; ty: number; notice?: string }
   | { type: 'chat_message'; message: ChatMessage }
@@ -901,7 +946,13 @@ export type ServerMessage =
     }
   | {
       type: 'session_kicked';
-      reason: 'other_device' | 'background_timeout' | 'server_shutdown' | 'session_expired';
+      reason:
+        | 'other_device'
+        | 'background_timeout'
+        | 'server_shutdown'
+        | 'session_expired'
+        | 'kicked_from_server'
+        | 'banned_from_server';
       message: string;
     }
   | {
@@ -917,6 +968,8 @@ export type DisconnectReason =
   | 'background_timeout'
   | 'server_shutdown'
   | 'session_expired'
+  | 'kicked_from_server'
+  | 'banned_from_server'
   | 'manual';
 
 export interface ConnectionStateInfo {
@@ -943,6 +996,7 @@ const BACKGROUND_CUTOFF_MS = 20_000;
 
 export class GameSocketClient {
   private ws: WebSocket | null = null;
+  private localChannel: { send: (msg: ClientMessage) => void; close: () => void } | null = null;
   private listeners = new Set<(msg: ServerMessage) => void>();
   private statusListeners = new Set<(connected: boolean) => void>();
   private stateListeners = new Set<(state: ConnectionStateInfo) => void>();
@@ -979,6 +1033,7 @@ export class GameSocketClient {
   };
 
   private readonly handleOffline = () => {
+    if (isOfflineLocalMode() || this.localChannel) return;
     if (!this.helloPayload) return;
     this.stopHeartbeat();
     if (this.ws) {
@@ -1019,6 +1074,14 @@ export class GameSocketClient {
   };
 
   private readonly handleVisibilityOrFocus = () => {
+    if (isOfflineLocalMode() || this.localChannel) {
+      // Local in-process server stays alive across Android WebView background/foreground transitions
+      this.clearBackgroundCutoffTimer();
+      if (this.helloPayload && !this.suppressAutoReconnect && (!this.connected || !this.localChannel)) {
+        this.openSocket();
+      }
+      return;
+    }
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
       if (!this.helloPayload) return;
       if (this.ws && this.ws.readyState === WebSocket.OPEN && this.wsSessionToken) {
@@ -1094,6 +1157,7 @@ export class GameSocketClient {
   }
 
   private sendDisconnectBeacon() {
+    if (isOfflineLocalMode() || this.localChannel) return;
     if (this.disconnectBeaconSent || typeof navigator === 'undefined') return;
     const token = this.helloPayload?.token;
     const wsSessionToken = this.wsSessionToken;
@@ -1103,17 +1167,18 @@ export class GameSocketClient {
       ...(wsSessionToken ? { wsSessionToken } : {}),
       ...(token ? { token } : {}),
     });
+    const disconnectUrl = resolveApiUrl('/api/session/disconnect');
     try {
       if (typeof navigator.sendBeacon === 'function') {
         const blob = new Blob([payload], { type: 'application/json' });
-        navigator.sendBeacon('/api/session/disconnect', blob);
+        navigator.sendBeacon(disconnectUrl, blob);
         return;
       }
     } catch {
       // fall back to keepalive fetch
     }
     try {
-      void fetch('/api/session/disconnect', {
+      void fetch(disconnectUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: payload,
@@ -1160,6 +1225,18 @@ export class GameSocketClient {
     this.suppressAutoReconnect = false;
     this.disconnectBeaconSent = false;
     this.reconnectAttempts = 0;
+    if (isOfflineLocalMode() && this.localChannel) {
+      this.localChannel.send({ type: 'hello', token: cleanToken });
+      return;
+    }
+    if (!isOfflineLocalMode() && this.localChannel) {
+      try {
+        this.localChannel.close();
+      } catch {
+        // ignore
+      }
+      this.localChannel = null;
+    }
     if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
       if (this.ws.readyState === WebSocket.OPEN) {
         this.ws.send(JSON.stringify({ type: 'hello', token: cleanToken }));
@@ -1180,6 +1257,14 @@ export class GameSocketClient {
     }
     this.reconnectAttempts = 0;
     this.pendingAcks.clear();
+    if (this.localChannel) {
+      try {
+        this.localChannel.close();
+      } catch {
+        // ignore
+      }
+      this.localChannel = null;
+    }
     if (this.ws) {
       try {
         this.ws.onclose = null;
@@ -1196,7 +1281,9 @@ export class GameSocketClient {
       attempt: 1,
       maxAttempts: MAX_RECONNECT_ATTEMPTS,
       reason: 'network_lost',
-      message: 'Reconnecting to Alteria — all progress is saved.',
+      message: isOfflineLocalMode()
+        ? 'Reconnecting to Offline Local Host...'
+        : 'Reconnecting to Alteria — all progress is saved.',
     });
     this.openSocket();
   }
@@ -1345,26 +1432,139 @@ export class GameSocketClient {
     }
   }
 
+  private handleIncomingMessage(msg: ServerMessage) {
+    this.lastMessageReceivedAt = Date.now();
+    if (msg.type === 'welcome') {
+      this.wsSessionToken = msg.sessionToken ?? null;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        this.send({ type: 'presence_state', state: 'background' });
+      }
+      if (this.activeWorldName) {
+        this.send({
+          type: 'join_world',
+          worldName: this.activeWorldName,
+          resumePosition: this.lastLocalPose,
+        });
+      } else {
+        this.flushPendingQueue();
+      }
+    } else if (msg.type === 'world_joined') {
+      this.activeWorldName = msg.world.name;
+      this.currentWorldRevision = msg.world.revision ?? 0;
+      this.pendingAcks.clear();
+      this.flushPendingQueue();
+    } else if (msg.type === 'world_kicked') {
+      this.activeWorldName = null;
+      this.lastLocalPose = undefined;
+      this.currentWorldRevision = 0;
+      this.pendingAcks.clear();
+    } else if (msg.type === 'session_kicked') {
+      this.suppressAutoReconnect = true;
+      this.stopHeartbeat();
+      this.clearBackgroundCutoffTimer();
+      if (this.reconnectTimer !== null && typeof window !== 'undefined') {
+        window.clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+      }
+      this.wsSessionToken = null;
+      this.pendingAcks.clear();
+      if (msg.reason === 'other_device' || msg.reason === 'session_expired') {
+        this.helloPayload = null;
+        this.activeWorldName = null;
+        this.lastLocalPose = undefined;
+      }
+      this.setConnectedState(false);
+      this.setConnectionState({
+        phase: 'disconnected',
+        attempt: 0,
+        maxAttempts: MAX_RECONNECT_ATTEMPTS,
+        reason: msg.reason,
+        message: msg.message,
+      });
+    } else if (msg.type === 'tile_updated' || msg.type === 'homeworld_state_updated') {
+      if (typeof msg.revision === 'number' && msg.revision > this.currentWorldRevision) {
+        this.currentWorldRevision = msg.revision;
+      }
+    } else if (msg.type === 'world_resized') {
+      if (typeof msg.world?.revision === 'number' && msg.world.revision > this.currentWorldRevision) {
+        this.currentWorldRevision = msg.world.revision;
+      }
+    } else if (msg.type === 'action_ack') {
+      this.pendingAcks.delete(msg.ackId);
+    } else if (msg.type === 'pong') {
+      this.lastPongAt = Date.now();
+      this.latencyMs = Math.max(0, this.lastPongAt - msg.clientTime);
+      if (msg.authenticated === false && this.helloPayload) {
+        if (this.localChannel) {
+          this.localChannel.send({ type: 'hello', token: this.helloPayload.token });
+        } else if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+          this.ws.send(JSON.stringify({ type: 'hello', token: this.helloPayload.token }));
+        }
+      }
+    } else if (msg.type === 'auth_error') {
+      this.suppressAutoReconnect = true;
+      this.wsSessionToken = null;
+      this.helloPayload = null;
+      this.activeWorldName = null;
+      this.pendingAcks.clear();
+      this.setConnectionState({
+        phase: 'disconnected',
+        attempt: 0,
+        maxAttempts: MAX_RECONNECT_ATTEMPTS,
+        reason: 'session_expired',
+        message: msg.message,
+      });
+    }
+    this.listeners.forEach((cb) => cb(msg));
+  }
+
   private flushPendingQueue() {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || this.pendingQueue.length === 0) return;
+    const canSendLocal = Boolean(this.localChannel && this.wsSessionToken);
+    const canSendWs = Boolean(this.ws && this.ws.readyState === WebSocket.OPEN);
+    if ((!canSendLocal && !canSendWs) || this.pendingQueue.length === 0) return;
     const cutoff = Date.now() - 15000;
     const items = this.pendingQueue.splice(0, this.pendingQueue.length);
     for (const item of items) {
       if (item.queuedAt >= cutoff) {
         const prepared = this.prepareOutboundMessage(item.msg);
         this.trackPendingAck(prepared);
-        this.ws.send(JSON.stringify(prepared));
+        if (this.localChannel) {
+          this.localChannel.send(prepared);
+        } else if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+          this.ws.send(JSON.stringify(prepared));
+        }
       }
     }
   }
 
   private openSocket() {
     if (typeof window === 'undefined') return;
+    if (isOfflineLocalMode()) {
+      if (this.localChannel) return;
+      const channel = localVirtualServer.connectSocket((msg) => {
+        if (this.localChannel !== channel) return;
+        this.handleIncomingMessage(msg);
+      });
+      this.localChannel = channel;
+      this.reconnectAttempts = 0;
+      this.disconnectBeaconSent = false;
+      this.lastMessageReceivedAt = Date.now();
+      this.wsSessionToken = null;
+      this.setConnectedState(true);
+      this.setConnectionState({
+        phase: 'connected',
+        attempt: 0,
+        maxAttempts: MAX_RECONNECT_ATTEMPTS,
+      });
+      if (this.helloPayload) {
+        channel.send({ type: 'hello', token: this.helloPayload.token });
+      }
+      return;
+    }
     if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
       return;
     }
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const url = `${proto}//${window.location.host}/ws`;
+    const url = resolveWsUrl();
     const ws = new WebSocket(url);
     this.ws = ws;
 
@@ -1388,87 +1588,14 @@ export class GameSocketClient {
 
     ws.onmessage = (ev) => {
       if (this.ws !== ws) return;
-      this.lastMessageReceivedAt = Date.now();
       try {
         const msg = JSON.parse(ev.data) as ServerMessage;
-        if (msg.type === 'welcome') {
-          this.wsSessionToken = msg.sessionToken ?? null;
-          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-            this.send({ type: 'presence_state', state: 'background' });
-          }
-          if (this.activeWorldName) {
-            this.send({
-              type: 'join_world',
-              worldName: this.activeWorldName,
-              resumePosition: this.lastLocalPose,
-            });
-          } else {
-            this.flushPendingQueue();
-          }
-        } else if (msg.type === 'world_joined') {
-          this.activeWorldName = msg.world.name;
-          this.currentWorldRevision = msg.world.revision ?? 0;
-          this.pendingAcks.clear();
-          this.flushPendingQueue();
-        } else if (msg.type === 'world_kicked') {
-          this.activeWorldName = null;
-          this.lastLocalPose = undefined;
-          this.currentWorldRevision = 0;
-          this.pendingAcks.clear();
-        } else if (msg.type === 'session_kicked') {
-          this.suppressAutoReconnect = true;
-          this.stopHeartbeat();
-          this.clearBackgroundCutoffTimer();
-          if (this.reconnectTimer !== null && typeof window !== 'undefined') {
-            window.clearTimeout(this.reconnectTimer);
-            this.reconnectTimer = null;
-          }
-          this.wsSessionToken = null;
-          this.pendingAcks.clear();
-          if (msg.reason === 'other_device' || msg.reason === 'session_expired') {
-            this.helloPayload = null;
-            this.activeWorldName = null;
-            this.lastLocalPose = undefined;
-          }
-          this.setConnectedState(false);
-          this.setConnectionState({
-            phase: 'disconnected',
-            attempt: 0,
-            maxAttempts: MAX_RECONNECT_ATTEMPTS,
-            reason: msg.reason,
-            message: msg.message,
-          });
-        } else if (msg.type === 'tile_updated') {
-          if (typeof msg.revision === 'number' && msg.revision > this.currentWorldRevision) {
-            this.currentWorldRevision = msg.revision;
-          }
-        } else if (msg.type === 'action_ack') {
-          this.pendingAcks.delete(msg.ackId);
-        } else if (msg.type === 'pong') {
-          this.lastPongAt = Date.now();
-          this.latencyMs = Math.max(0, this.lastPongAt - msg.clientTime);
-          if (msg.authenticated === false && this.helloPayload) {
-            ws.send(JSON.stringify({ type: 'hello', token: this.helloPayload.token }));
-          }
-        } else if (msg.type === 'auth_error') {
-          this.suppressAutoReconnect = true;
-          this.wsSessionToken = null;
-          this.helloPayload = null;
-          this.activeWorldName = null;
-          this.pendingAcks.clear();
-          this.setConnectionState({
-            phase: 'disconnected',
-            attempt: 0,
-            maxAttempts: MAX_RECONNECT_ATTEMPTS,
-            reason: 'session_expired',
-            message: msg.message,
-          });
-        }
-        this.listeners.forEach((cb) => cb(msg));
+        this.handleIncomingMessage(msg);
       } catch {
         // Ignore malformed server frame
       }
     };
+
 
     ws.onclose = () => {
       if (this.ws !== ws) return;
@@ -1497,8 +1624,8 @@ export class GameSocketClient {
   getConnectionDiagnostics() {
     return {
       connected: this.connected,
-      readyState: this.ws?.readyState ?? WebSocket.CLOSED,
-      latencyMs: this.latencyMs,
+      readyState: this.localChannel ? WebSocket.OPEN : (this.ws?.readyState ?? WebSocket.CLOSED),
+      latencyMs: this.localChannel ? 0 : this.latencyMs,
       lastPongAt: this.lastPongAt,
       pendingAckCount: this.pendingAcks.size,
       worldRevision: this.currentWorldRevision,
@@ -1542,6 +1669,11 @@ export class GameSocketClient {
       };
     }
     const prepared = this.prepareOutboundMessage(msg);
+    if (this.localChannel && this.wsSessionToken) {
+      this.trackPendingAck(prepared);
+      this.localChannel.send(prepared);
+      return;
+    }
     if (this.ws && this.ws.readyState === WebSocket.OPEN && this.wsSessionToken) {
       this.trackPendingAck(prepared);
       this.ws.send(JSON.stringify(prepared));
@@ -1561,7 +1693,7 @@ export class GameSocketClient {
         this.pendingQueue.shift();
       }
     }
-    if (this.helloPayload && (!this.ws || this.ws.readyState === WebSocket.CLOSED)) {
+    if (this.helloPayload && !this.localChannel && (!this.ws || this.ws.readyState === WebSocket.CLOSED)) {
       this.scheduleReconnect();
     }
   }
@@ -1608,6 +1740,14 @@ export class GameSocketClient {
       maxAttempts: MAX_RECONNECT_ATTEMPTS,
       reason: 'manual',
     });
+    if (this.localChannel) {
+      try {
+        this.localChannel.close();
+      } catch {
+        // ignore
+      }
+      this.localChannel = null;
+    }
     if (this.ws) {
       try {
         this.ws.onclose = null;

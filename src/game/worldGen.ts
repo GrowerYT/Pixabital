@@ -1,6 +1,21 @@
 import { BEDROCK_ROWS, WORLD_HEIGHT, WORLD_TILE_COUNT, WORLD_WIDTH } from './constants.ts';
 import { ITEM_IDS, type WorldSceneryTheme } from './catalog.ts';
 import { getRiftTierConfig, pickWeightedRiftOreChunk, type RiftTier } from './rifts.ts';
+import {
+  HOMEWORLD_CORE_X,
+  HOMEWORLD_CORE_Y,
+  HOMEWORLD_LOOTBOX_X,
+  HOMEWORLD_LOOTBOX_Y,
+  HOMEWORLD_PORTAL_X,
+  HOMEWORLD_PORTAL_Y,
+  HOMEWORLD_SCHEMA_VERSION,
+  HOMEWORLD_SURFACE_Y,
+  HOMEWORLD_SYSTEM_STRIP_WIDTH,
+  createDefaultReservoirState,
+  getWorldSizeTierSpec,
+  type HomeworldReservoirState,
+  type ProviderStatus,
+} from './homeworld.ts';
 
 export interface PlantedTree {
   x: number;
@@ -100,11 +115,19 @@ export interface MatteragenRecord {
   x: number;
   y: number;
   typeId: number; // 551..555
-  level: number; // 1..5
+  instanceId?: string; // Unique per-placement instance identity
+  level: number; // Legacy alias for cycleEfficiencyLevel (1..10)
+  cycleEfficiencyLevel?: number; // Track 1: 1..10 (0%..-45% cycle duration)
+  energeticEfficiencyLevel?: number; // Track 2: 1..6 (0%..-25% power draw)
+  resourcefulYieldLevel?: number; // Track 3: 1..10 (yield range + bonus cell %)
   placedAtMs: number;
   lastHarvestMs: number;
+  cycleStartedAtMs?: number;
+  cycleDurationMs?: number;
+  status?: ProviderStatus; // 'idle' | 'active' | 'ready'
   isReady: boolean;
-  active?: boolean; // undefined/true = Active (In Progress or Ready), false = Inactive standby
+  active?: boolean; // true only while status === 'active'
+  reservedPowerMilliUnits?: number;
   storedDrops?: { itemId: number; count: number }[];
 }
 
@@ -114,9 +137,12 @@ export interface AtmMachineRecord {
   ownerId: string;
   placedAtMs: number;
   lastHarvestMs: number;
+  cycleStartedAtMs?: number;
   intervalMs: number; // 30m - 1.5h random interval per cycle
+  status?: ProviderStatus; // 'idle' | 'active' | 'ready'
   isReady: boolean;
-  active?: boolean; // undefined/true = Active (In Progress or Ready), false = Inactive standby
+  active?: boolean; // true only while status === 'active'
+  reservedPowerMilliUnits?: number; // 125 mU (1.25 Power Units) while active
   storedGems: number; // 5 - 125 Gems when ready
 }
 
@@ -310,6 +336,13 @@ export interface WorldState {
   hasFurnaceExpansion?: boolean;
   hasVaultboxExpansion?: boolean;
   hasFishArchiveExpansion?: boolean;
+  homeworldSchemaVersion?: number;
+  sizeTier?: number; // 1..25
+  buildWidth?: number; // 21..80 (purchased building area width, excluding 10-wide reserved strip)
+  buildHeight?: number; // 20..60 (purchased building area height, excluding 6 bottom bedrock rows)
+  fertilityLevel?: number; // 1..25
+  powerCapacityLevel?: number; // 1..25
+  reservoir?: HomeworldReservoirState;
   nexusLayoutVersion?: number;
   sceneryTheme?: WorldSceneryTheme;
   revision: number;
@@ -324,7 +357,7 @@ export interface DoorLinkRecord {
 }
 
 export interface NexusDoorDestination {
-  id: 'west_greens' | 'east_steward' | 'upper_exchange' | 'center_plaza';
+  id: 'west_greens' | 'digichange' | 'center_plaza' | 'east_steward' | 'rift_gate';
   label: string;
   subtitle: string;
   tx: number;
@@ -335,34 +368,41 @@ export const NEXUS_DOOR_DESTINATIONS: NexusDoorDestination[] = [
   {
     id: 'west_greens',
     label: '← Fresh Greens',
-    subtitle: 'West Wing — Sell Harvested Crops for Digibits & Buy Crop Seeds',
-    tx: 39,
+    subtitle: 'West Bay — Sell Harvested Crops for DigiBits & Buy Crop Seeds',
+    tx: 38,
+    ty: 29,
+  },
+  {
+    id: 'digichange',
+    label: '◈ Digichange',
+    subtitle: 'Market Terminal — Live DigiBits ↔ Pixobyte Exchange',
+    tx: 44,
+    ty: 29,
+  },
+  {
+    id: 'center_plaza',
+    label: '⦿ Arrival Core',
+    subtitle: 'Central Promenade — NEXUS Entry Portal & Gateway Airlock',
+    tx: 50,
     ty: 29,
   },
   {
     id: 'east_steward',
     label: 'Realm Steward →',
-    subtitle: 'East Wing — Conjure Your 50×40 Personal World & Starter Lootbox',
-    tx: 61,
+    subtitle: 'East Bay — Claim Your Homeworld Sanctuary & Starter Supply Lootbox',
+    tx: 58,
     ty: 29,
   },
   {
-    id: 'upper_exchange',
-    label: '↑ Trading Loft',
-    subtitle: 'Upper Loft — Global Exchange & Pixobyte Digichange Terminal',
-    tx: 50,
-    ty: 23,
-  },
-  {
-    id: 'center_plaza',
-    label: '⦿ Arrival Core',
-    subtitle: 'Main Deck — NEXUS Spawn Portal & Gateway Airlock Door',
-    tx: 50,
+    id: 'rift_gate',
+    label: '✦ Rift Gate',
+    subtitle: 'Far-East Terminal — Dimensional Rift Keys & T-1..T-5 Expeditions',
+    tx: 64,
     ty: 29,
   },
 ];
 
-export const NEXUS_LAYOUT_VERSION = 9;
+export const NEXUS_LAYOUT_VERSION = 10;
 
 export function hashWorldSeed(name: string): number {
   let h = 2166136261 >>> 0;
@@ -402,20 +442,18 @@ export function generateWorld(
   const seed = hashWorldSeed(normalized);
   const rand = createRng(seed);
 
-  // Personal World Generation: 50x40 Default Plain World with Indestructible Pregen Foundation
+  // Personal Homeworld v2 Generation: West-Anchored Reserved System Strip (x=0..9) + Tier 1 21×20 Building Area (x=10..30)
+  // Total actual dimensions at Tier 1: 31 × 26 (10 reserved + 21 buildable wide; 20 playable + 6 bedrock tall)
   if (options?.isPersonalWorld) {
-    const pWidth = 50;
-    const pHeight = 40;
+    const tier1 = getWorldSizeTierSpec(1);
+    const pWidth = tier1.actualWidth; // 31
+    const pHeight = tier1.actualHeight; // 26
+    const pPlayableRows = tier1.buildHeight; // 20 (bottom 6 rows y=20..25 are bedrock)
     const pTileCount = pWidth * pHeight;
     const pFg = new Array<number>(pTileCount).fill(ITEM_IDS.AIR);
     const pBg = new Array<number>(pTileCount).fill(ITEM_IDS.BG_SKY);
     const pFluidType = new Array<number>(pTileCount).fill(0);
     const pFluidLevel = new Array<number>(pTileCount).fill(0);
-
-    const pSpawnX = 25;
-    const pSurfaceY = 20;
-    const pSpawnY = pSurfaceY - 1; // 19
-    const pPlayableRows = pHeight - BEDROCK_ROWS; // 34 (bottom 6 rows y=34..39 are bedrock)
 
     for (let x = 0; x < pWidth; x++) {
       for (let y = 0; y < pHeight; y++) {
@@ -423,10 +461,16 @@ export function generateWorld(
         if (y >= pPlayableRows) {
           pFg[idx] = ITEM_IDS.BEDROCK;
           pBg[idx] = ITEM_IDS.GP_CAVE_BACKGROUND;
-        } else if (y >= pSurfaceY) {
-          // Plain Dirt underground & surface
-          pFg[idx] = ITEM_IDS.GP_DIRT;
-          pBg[idx] = ITEM_IDS.GP_CAVE_BACKGROUND;
+        } else if (y >= HOMEWORLD_SURFACE_Y) {
+          if (x < HOMEWORLD_SYSTEM_STRIP_WIDTH) {
+            // Indestructible west-side Sanctuary Plaza (0..6), Walkway (7), and Water Reservoir foundation (8..9)
+            pFg[idx] = ITEM_IDS.GP_ROCK;
+            pBg[idx] = ITEM_IDS.GP_ROCK_BACKGROUND;
+          } else {
+            // Purchased building-area soil (x = 10..30, y = 10..19)
+            pFg[idx] = ITEM_IDS.GP_DIRT;
+            pBg[idx] = ITEM_IDS.GP_CAVE_BACKGROUND;
+          }
         } else {
           pFg[idx] = ITEM_IDS.AIR;
           pBg[idx] = ITEM_IDS.BG_SKY;
@@ -434,27 +478,15 @@ export function generateWorld(
       }
     }
 
-    // Lower 5-wide Indestructible Starting Platform (x = 23..27, y = 20)
-    for (let x = pSpawnX - 2; x <= pSpawnX + 2; x++) {
-      const idx = pSurfaceY * pWidth + x;
-      pFg[idx] = ITEM_IDS.GP_ROCK;
-      pBg[idx] = ITEM_IDS.GP_ROCK_BACKGROUND;
-    }
+    // Entrance Portal (1×2 anchored at (2, 9), occupying (2, 8) and (2, 9))
+    pFg[HOMEWORLD_PORTAL_Y * pWidth + HOMEWORLD_PORTAL_X] = ITEM_IDS.ENTRANCE_PORTAL;
 
-    // Entrance Portal in the middle of the Starting Platform (25, 19)
-    pFg[pSpawnY * pWidth + pSpawnX] = ITEM_IDS.ENTRANCE_PORTAL;
+    // Homeworld Core Console directly beside Entrance Portal at (3, 9)
+    pFg[HOMEWORLD_CORE_Y * pWidth + HOMEWORLD_CORE_X] = ITEM_IDS.WORLD_CORE;
 
-    // One-Time Starter Supply Lootbox on the starting platform next to the Entrance Portal (26, 19)
+    // One-Time Starter Supply Lootbox on Sanctuary Plaza at (5, 9) — unobstructed from Portal/Core/movement
     if (options.includeStarterLootbox !== false) {
-      pFg[pSpawnY * pWidth + (pSpawnX + 1)] = ITEM_IDS.STARTER_LOOTBOX;
-    }
-
-    // Upper 5-wide Indestructible WorldCore Platform (x = 23..27, y = 16 -> 3 empty blocks y=19,18,17 in-between)
-    const upperPlatformY = pSurfaceY - 4; // 16
-    for (let x = pSpawnX - 2; x <= pSpawnX + 2; x++) {
-      const idx = upperPlatformY * pWidth + x;
-      pBg[idx] = ITEM_IDS.GP_ROCK_BACKGROUND;
-      pFg[idx] = x === pSpawnX ? ITEM_IDS.WORLD_CORE : ITEM_IDS.GP_WOODEN_PLATFORM;
+      pFg[HOMEWORLD_LOOTBOX_Y * pWidth + HOMEWORLD_LOOTBOX_X] = ITEM_IDS.STARTER_LOOTBOX;
     }
 
     return {
@@ -466,8 +498,15 @@ export function generateWorld(
       worldFamily: 'temperate',
       terraBlasted: terraBlast,
       isPersonalRealm: true,
-      spawnX: pSpawnX,
-      spawnY: pSpawnY,
+      homeworldSchemaVersion: HOMEWORLD_SCHEMA_VERSION,
+      sizeTier: tier1.tier,
+      buildWidth: tier1.buildWidth,
+      buildHeight: tier1.buildHeight,
+      fertilityLevel: 1,
+      powerCapacityLevel: 1,
+      reservoir: createDefaultReservoirState(Date.now()),
+      spawnX: HOMEWORLD_PORTAL_X,
+      spawnY: HOMEWORLD_PORTAL_Y,
       fg: pFg,
       bg: pBg,
       fluidType: pFluidType,
@@ -497,9 +536,9 @@ export function generateWorld(
     };
   }
 
-  // Main System World: NEXUS — Compact Hyperspace Cosmic Hub
-  // One unified 33-tile Main Concourse Deck (x = 34..66, y = 30) with categorized NPC wings
-  // and one 15-tile Upper Terminal Loft (x = 43..57, y = 24) directly overhead.
+  // Main System World: NEXUS — Minimalist Single-Deck Horizontal Promenade (v10)
+  // Restrained 37-tile orbital deck (x = 32..68, y = 30) with clean open sky & linear station flow:
+  // Fresh Greens (38) -> Pixobyte Digichange (44) -> Arrival Portal (50) & Gateway Door (52) -> Realm Steward (58) -> Rift Gate (64)
   if (normalized === 'NEXUS') {
     const nWidth = WORLD_WIDTH; // 100
     const nHeight = WORLD_HEIGHT; // 60
@@ -518,117 +557,52 @@ export function generateWorld(
     const mainDeckY = 30;
     const spawnY = mainDeckY - 1; // 29
 
-    // 1. Main Concourse Deck (x = 34..74, y = 30)
-    //    West NPC Market Wing (34..44) | Center Arrival Core (45..55) | East Realm & Rift Gate Wing (56..74)
-    for (let x = 34; x <= 74; x++) {
-      const isOuterEdge = x === 34 || x === 74;
-      const isBouncePad = x === 45 || x === 55;
-      const isWestStandPad = x >= 38 && x <= 40;
-      const isEastStandPad = x >= 60 && x <= 62;
-      const isRiftPad = x >= 68 && x <= 70;
-      const isCoreConduit = x === 46 || x === 50 || x === 54;
-
-      nFg[mainDeckY * nWidth + x] = isBouncePad
-        ? ITEM_IDS.BOUNCE_PAD
-        : isOuterEdge
-          ? ITEM_IDS.SCIFI_AIRLOCK_FRAME
-          : isWestStandPad || isRiftPad
-            ? ITEM_IDS.SCIFI_CRYO_PANEL
-            : isEastStandPad || isCoreConduit
-              ? ITEM_IDS.SCIFI_ION_CONDUIT
-              : ITEM_IDS.SCIFI_ORBITAL_HULL;
-
-      // Keep deck trim sleek so the radial hyperspace warp tunnel shines openly behind players
+    // 1. Minimalist Single-Deck Promenade (x = 32..68, y = 30; 3-material palette)
+    const stationPadXs = new Set<number>([38, 44, 50, 52, 58, 64]);
+    for (let x = 32; x <= 68; x++) {
+      const isOuterCap = x === 32 || x === 68;
+      nFg[mainDeckY * nWidth + x] = isOuterCap
+        ? ITEM_IDS.SCIFI_AIRLOCK_FRAME
+        : stationPadXs.has(x)
+          ? ITEM_IDS.SCIFI_ION_CONDUIT
+          : ITEM_IDS.SCIFI_ORBITAL_HULL;
       nBg[mainDeckY * nWidth + x] = ITEM_IDS.SCIFI_BULKHEAD_BG;
     }
 
-    // Subtle localized bay backplates directly behind the active station bays (walkways remain open to cosmic warp)
-    // West Market Bay backdrop (x = 38..40, y = 29)
-    nBg[spawnY * nWidth + 38] = ITEM_IDS.SCIFI_QUARANTINE_BG;
-    nBg[spawnY * nWidth + 39] = ITEM_IDS.SCIFI_STARFIELD_BG;
-    nBg[spawnY * nWidth + 40] = ITEM_IDS.SCIFI_QUARANTINE_BG;
+    // 2. Clean 1-row Structural Spine directly beneath deck (x = 34..66, y = 31)
+    for (let x = 34; x <= 66; x++) {
+      const isBeamNode = x === 38 || x === 44 || x === 50 || x === 58 || x === 64;
+      nFg[(mainDeckY + 1) * nWidth + x] = isBeamNode
+        ? ITEM_IDS.SCIFI_ION_CONDUIT
+        : ITEM_IDS.SCIFI_ORBITAL_HULL;
+      nBg[(mainDeckY + 1) * nWidth + x] = ITEM_IDS.SCIFI_BULKHEAD_BG;
+    }
 
-    // Center Arrival Core backdrop (x = 48..52, y = 29; single accent behind top of portal at 50, 28)
-    nBg[spawnY * nWidth + 48] = ITEM_IDS.SCIFI_BULKHEAD_BG;
-    nBg[spawnY * nWidth + 49] = ITEM_IDS.SCIFI_TELEMETRY_BG;
-    nBg[spawnY * nWidth + 50] = ITEM_IDS.SCIFI_POWER_SPINE_BG;
+    // 3. Minimalist Localized Station Backplates (walkways remain open cosmic warp)
+    nBg[spawnY * nWidth + 38] = ITEM_IDS.SCIFI_STARFIELD_BG;
     nBg[(spawnY - 1) * nWidth + 50] = ITEM_IDS.SCIFI_STARFIELD_BG;
-    nBg[spawnY * nWidth + 51] = ITEM_IDS.SCIFI_TELEMETRY_BG;
+    nBg[spawnY * nWidth + 50] = ITEM_IDS.SCIFI_POWER_SPINE_BG;
+    nBg[spawnY * nWidth + 52] = ITEM_IDS.SCIFI_TELEMETRY_BG;
+    nBg[spawnY * nWidth + 58] = ITEM_IDS.SCIFI_STARFIELD_BG;
+    nBg[spawnY * nWidth + 64] = ITEM_IDS.SCIFI_POWER_SPINE_BG;
 
-    // East Realm Steward Bay backdrop (x = 60..62, y = 29)
-    nBg[spawnY * nWidth + 60] = ITEM_IDS.SCIFI_HEX_REACTOR_BG;
-    nBg[spawnY * nWidth + 61] = ITEM_IDS.SCIFI_STARFIELD_BG;
-    nBg[spawnY * nWidth + 62] = ITEM_IDS.SCIFI_HEX_REACTOR_BG;
+    // 4. Left-to-Right Single-Deck Stations (unobstructed walkways, non-overlapping hitboxes)
+    // West Market Bay: Fresh Greens Vendor NPC at (38, 29) [3x2 hitbox: x=37..39]
+    nFg[spawnY * nWidth + 38] = ITEM_IDS.GREENS_VENDOR_NPC;
 
-    // Sleek tapered under-deck hull keel (y = 31: x = 37..71; y = 32: slim center core x = 47..53)
-    for (let x = 37; x <= 71; x++) {
-      nFg[(mainDeckY + 1) * nWidth + x] =
-        x === 39 || x === 45 || x === 50 || x === 55 || x === 61 || x === 69
-          ? ITEM_IDS.SCIFI_VIEWGLASS
-          : x === 42 || x === 47 || x === 53 || x === 58 || x === 66
-            ? ITEM_IDS.SCIFI_CRYO_PANEL
-            : ITEM_IDS.SCIFI_SOLAR_LATTICE;
-      nBg[(mainDeckY + 1) * nWidth + x] = ITEM_IDS.SCIFI_HEX_REACTOR_BG;
-    }
-    for (let x = 47; x <= 53; x++) {
-      nFg[(mainDeckY + 2) * nWidth + x] =
-        x === 50 ? ITEM_IDS.SCIFI_CRYO_PANEL : ITEM_IDS.SCIFI_ION_CONDUIT;
-      nBg[(mainDeckY + 2) * nWidth + x] = ITEM_IDS.SCIFI_POWER_SPINE_BG;
-    }
+    // Exchange Bay: 1x2 Pixobyte Digichange Background Terminal at (44, 28..29)
+    nBg[(spawnY - 1) * nWidth + 44] = ITEM_IDS.PIXOBYTE_DIGICHANGE;
+    nBg[spawnY * nWidth + 44] = ITEM_IDS.PIXOBYTE_DIGICHANGE;
 
-    // Center Arrival Core: Entrance Portal (50, 29), Gateway Airlock Door (52, 29), directional signs (47, 29) & (53, 29)
+    // Center Arrival Sanctuary: Entrance Portal at (50, 29) & NEXUS Gateway Door at (52, 29)
     nFg[spawnY * nWidth + spawnX] = ITEM_IDS.ENTRANCE_PORTAL;
     nBg[spawnY * nWidth + 52] = ITEM_IDS.SCIFI_AIRLOCK_DOOR;
-    nFg[spawnY * nWidth + 47] = ITEM_IDS.WOODEN_SIGN;
-    nFg[spawnY * nWidth + 53] = ITEM_IDS.WOODEN_SIGN;
 
-    // West NPC Market Wing: Fresh Greens Vendor NPC at (39, 29) + info sign at (36, 29)
-    nFg[spawnY * nWidth + 39] = ITEM_IDS.GREENS_VENDOR_NPC;
-    nFg[spawnY * nWidth + 36] = ITEM_IDS.WOODEN_SIGN;
+    // East Realm Bay: Realm Steward / Landlord NPC at (58, 29) [3x2 hitbox: x=57..59]
+    nFg[spawnY * nWidth + 58] = ITEM_IDS.LANDLORD_NPC;
 
-    // East NPC Realm Wing: Realm Steward / Landlord NPC at (61, 29) + info sign at (64, 29)
-    nFg[spawnY * nWidth + 61] = ITEM_IDS.LANDLORD_NPC;
-    nFg[spawnY * nWidth + 64] = ITEM_IDS.WOODEN_SIGN;
-
-    // Far-East Rift Gate Sanctuary: 3×3 Rift Gate Terminal NPC anchored at (69, 29) (occupies x=68..70, y=27..29)
-    nFg[spawnY * nWidth + 69] = ITEM_IDS.RIFT_TERMINAL_NPC;
-    nFg[spawnY * nWidth + 66] = ITEM_IDS.WOODEN_SIGN;
-
-    // 2. Upper Terminal Loft (x = 43..57, y = 24 — 6 tiles above Main Deck)
-    //    Pass-through hover landing hatches at x = 44..45 and x = 55..56 aligned directly over the Main Deck bounce pads.
-    const loftDeckY = 24;
-    const loftFloorY = loftDeckY - 1; // 23
-    for (let x = 43; x <= 57; x++) {
-      const isOuterTip = x === 43 || x === 57;
-      const isLandingHatch = x === 44 || x === 45 || x === 55 || x === 56;
-      const isConduit = x === 46 || x === 50 || x === 54;
-
-      nFg[loftDeckY * nWidth + x] = isLandingHatch
-        ? ITEM_IDS.SCIFI_HOVER_PLATFORM
-        : isOuterTip
-          ? ITEM_IDS.SCIFI_AIRLOCK_FRAME
-          : isConduit
-            ? ITEM_IDS.SCIFI_ION_CONDUIT
-            : ITEM_IDS.SCIFI_ORBITAL_HULL;
-
-      if (!isLandingHatch) {
-        nBg[loftDeckY * nWidth + x] = ITEM_IDS.SCIFI_BULKHEAD_BG;
-      }
-    }
-
-    // Minimal central loft under-keel (x = 48..52, y = 25) keeping bounce-up chutes completely clear
-    for (let x = 48; x <= 52; x++) {
-      nFg[(loftDeckY + 1) * nWidth + x] =
-        x === 50 ? ITEM_IDS.SCIFI_CRYO_PANEL : ITEM_IDS.SCIFI_SOLAR_LATTICE;
-      nBg[(loftDeckY + 1) * nWidth + x] = ITEM_IDS.SCIFI_POWER_SPINE_BG;
-    }
-
-    // Upper Loft Stations: Return Gateway Door (50, 23), 1x2 Pixobyte Digichange (54, 22..23), Loft Sign (48, 23)
-    nBg[loftFloorY * nWidth + 46] = ITEM_IDS.SCIFI_TELEMETRY_BG;
-    nFg[loftFloorY * nWidth + 48] = ITEM_IDS.WOODEN_SIGN;
-    nBg[loftFloorY * nWidth + 50] = ITEM_IDS.SCIFI_AIRLOCK_DOOR;
-    nBg[(loftFloorY - 1) * nWidth + 54] = ITEM_IDS.PIXOBYTE_DIGICHANGE;
-    nBg[loftFloorY * nWidth + 54] = ITEM_IDS.PIXOBYTE_DIGICHANGE;
+    // Far-East Rift Gate Terminal NPC at (64, 29) [3x3 hitbox: x=63..65]
+    nFg[spawnY * nWidth + 64] = ITEM_IDS.RIFT_TERMINAL_NPC;
 
     return {
       name: normalized,
@@ -661,14 +635,7 @@ export function generateWorld(
       furnaces: {},
       oreCrushers: {},
       bfgCollectors: {},
-      signs: {
-        '47,29': '← Fresh Greens',
-        '53,29': 'Realm Steward & Rift Gate →',
-        '36,29': 'Fresh Greens Market: Trade harvested Crops for Digibits & buy Crop Seeds!',
-        '64,29': 'Realm Steward: Conjure your 50×40 Personal World & Starter Supply Lootbox!',
-        '66,29': 'Rift Gate Terminal → Buy T-1..T-5 Keys or insert a Key into the Circular Keyslot!',
-        '48,23': '↑ Trading Loft',
-      },
+      signs: {},
       doorLinks: {},
       worldXp: 0,
       worldLevel: 1,

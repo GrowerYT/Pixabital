@@ -1,7 +1,7 @@
 import React from 'react';
 
 export const DIGIBITS_ICON_SRC =
-  '/assets/aistudio/file_000000007cac8246a758fd2b7857df24_56dec2a9.png';
+  './assets/aistudio/file_000000007cac8246a758fd2b7857df24_56dec2a9.png';
 
 interface DigiBitsIconProps {
   className?: string;

@@ -39,7 +39,9 @@ import {
   type SlideDirection,
 } from './hub/hubLogic.ts';
 import { useHubViewportBudgets } from './hub/useHubViewport.ts';
-import { Compass, Globe, Megaphone, RefreshCw, Trophy, User, WifiOff } from 'lucide-react';
+import { ServerInfoModal } from './hub/ServerInfoModal.tsx';
+import { APP_NAME, APP_VERSION, type ServerIdentityInfo } from '../game/version.ts';
+import { Compass, Globe, Megaphone, RefreshCw, Server, Shield, Trophy, User, WifiOff } from 'lucide-react';
 
 const AnnouncementStudioModal = lazy(() => import('./AnnouncementStudioModal.tsx'));
 
@@ -74,6 +76,10 @@ export interface ModeSelectionProps {
   connected: boolean;
   announcements: GameAnnouncement[];
   toastMessage?: string | null;
+  serverInfo?: ServerIdentityInfo | null;
+  appVersion?: string;
+  onServerInfoUpdated?: (next: ServerIdentityInfo) => void;
+  onNotify?: (message: string) => void;
   onManageAnnouncement: (opts: AnnouncementManageOptions) => void;
   onReconnectNow: () => void;
   onEnterWorld: (worldName: string) => void;
@@ -665,6 +671,10 @@ export const ModeSelection: React.FC<ModeSelectionProps> = ({
   connected,
   announcements,
   toastMessage,
+  serverInfo = null,
+  appVersion = APP_VERSION,
+  onServerInfoUpdated,
+  onNotify,
   onManageAnnouncement,
   onReconnectNow,
   onEnterWorld,
@@ -678,7 +688,13 @@ export const ModeSelection: React.FC<ModeSelectionProps> = ({
   onOpenLeaderboard,
   onSignOut,
 }) => {
-  const isAdmin = canManageAnnouncements(role);
+  const hasServerAdminAccess =
+    role === 'admin' || Boolean(serverInfo?.isOwner || serverInfo?.isServerAdmin);
+  const isAdmin =
+    canManageAnnouncements(role) &&
+    (serverInfo?.serverType !== 'private_hosted' ||
+      Boolean(serverInfo?.isOwner) ||
+      Boolean(serverInfo?.adminPermissions?.announcements));
   const orientation = useViewportOrientation();
   const isPortrait = orientation === 'portrait';
   const viewport = useHubViewportBudgets();
@@ -727,10 +743,11 @@ export const ModeSelection: React.FC<ModeSelectionProps> = ({
     announcements.find((a) => a.id === selectedAnnouncementId) ??
     null;
 
-  // Admin Front-Page Banner Picker & Announcement Studio Modals
+  // Admin Front-Page Banner Picker, Announcement Studio & Server Info Modals
   const [frontPageAssignOpen, setFrontPageAssignOpen] = useState(false);
   const [editorOpen, setEditorOpen] = useState(false);
   const [editingAnnouncement, setEditingAnnouncement] = useState<GameAnnouncement | null>(null);
+  const [serverInfoOpen, setServerInfoOpen] = useState(false);
 
   const playUiTap = useCallback(() => {
     try {
@@ -785,14 +802,49 @@ export const ModeSelection: React.FC<ModeSelectionProps> = ({
             isCompactLandscape ? 'pt-1.5 pb-1' : 'pt-2.5 sm:pt-3.5 pb-1.5'
           } flex items-center justify-between gap-3`}
         >
-          <div className="flex items-center gap-2.5 min-w-0">
+          <div className="flex items-center gap-2 min-w-0 flex-wrap">
             <span
+              data-testid="hub-app-name"
               className={`alteria-font-art ${
-                isCompactLandscape ? 'text-sm sm:text-base' : 'text-base sm:text-xl'
+                isCompactLandscape ? 'text-xs sm:text-sm' : 'text-sm sm:text-lg'
               } tracking-wider text-[#ecf6ff] whitespace-nowrap shrink-0`}
             >
-              ALTERIA
+              {APP_NAME}
             </span>
+            <span
+              data-testid="hub-app-version"
+              className="px-1.5 py-0.5 rounded-[5px] border border-[#38bdf8]/40 bg-[#081a38]/90 font-mono-num text-[10px] font-bold text-[#7dd3fc] shrink-0"
+            >
+              {appVersion}
+            </span>
+
+            {hasServerAdminAccess ? (
+              <button
+                type="button"
+                data-testid="hub-server-info-btn"
+                onClick={() => {
+                  playUiTap();
+                  setServerInfoOpen(true);
+                }}
+                title="Open Connected Server Console & Share Settings"
+                className="hub-press-btn min-h-[28px] px-2.5 py-0.5 rounded-[7px] border border-[#facc15]/55 bg-[#1e1b0a]/85 hover:bg-[#332b0e] text-[#fde68a] text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer max-w-[190px] sm:max-w-[260px]"
+              >
+                <Shield className="w-3.5 h-3.5 text-[#facc15] shrink-0" />
+                <span className="truncate">
+                  {serverInfo?.serverName || 'Official Server'}
+                </span>
+              </button>
+            ) : (
+              <div
+                data-testid="hub-connected-server-readonly"
+                className="min-h-[28px] px-2.5 py-0.5 rounded-[7px] border border-[#36628f]/55 bg-[#061128]/85 text-[#bae6fd] text-[11px] font-semibold inline-flex items-center gap-1.5 max-w-[180px] sm:max-w-[240px]"
+              >
+                <Server className="w-3.5 h-3.5 text-[#38bdf8] shrink-0" />
+                <span className="truncate">
+                  {serverInfo?.serverName || 'Official Server'}
+                </span>
+              </div>
+            )}
           </div>
 
           <div className="flex items-center gap-2.5 sm:gap-3.5 shrink-0">
@@ -1203,6 +1255,20 @@ export const ModeSelection: React.FC<ModeSelectionProps> = ({
             )}
           />
         </Suspense>
+      )}
+
+      {/* Admin & Owner-Only Connected Server Console Modal */}
+      {hasServerAdminAccess && serverInfoOpen && (
+        <ServerInfoModal
+          open={serverInfoOpen}
+          onClose={() => {
+            playUiTap();
+            setServerInfoOpen(false);
+          }}
+          serverInfo={serverInfo}
+          onServerInfoUpdated={onServerInfoUpdated}
+          onNotify={onNotify}
+        />
       )}
     </div>
   );

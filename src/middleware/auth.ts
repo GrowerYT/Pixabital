@@ -1,9 +1,12 @@
 import type { NextFunction, Request, Response } from 'express';
-import type { DecodedIdToken } from 'firebase-admin/auth';
-import { adminAuth } from '../lib/firebase-admin.ts';
+import {
+  isSupabaseAdminConfigured,
+  verifySupabaseAccessToken,
+  type VerifiedSupabaseIdentity,
+} from '../lib/supabaseAdmin.ts';
 
 export interface AuthRequest extends Request {
-  user?: DecodedIdToken;
+  user?: VerifiedSupabaseIdentity;
 }
 
 export const requireAuth = async (
@@ -17,13 +20,20 @@ export const requireAuth = async (
     return;
   }
 
-  const token = authHeader.split('Bearer ')[1];
-  try {
-    const decodedToken = await adminAuth.verifyIdToken(token);
-    req.user = decodedToken;
-    next();
-  } catch (error) {
-    console.error('Error verifying Firebase ID token:', error);
-    res.status(401).json({ error: 'Unauthorized: Invalid token' });
+  if (!isSupabaseAdminConfigured()) {
+    res.status(503).json({
+      error: 'Supabase Auth is not configured on the Official Server host.',
+    });
+    return;
   }
+
+  const token = authHeader.slice(7).trim();
+  const identity = await verifySupabaseAccessToken(token);
+  if (!identity) {
+    res.status(401).json({ error: 'Unauthorized: Invalid Supabase access token' });
+    return;
+  }
+
+  req.user = identity;
+  next();
 };

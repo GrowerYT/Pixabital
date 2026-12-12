@@ -9,6 +9,7 @@ import {
   tileIndexIn,
 } from './rules.ts';
 import type { WorldState } from './worldGen.ts';
+import { getProviderStatus, isHomeworldV2, isWaterReservoirAt } from './homeworld.ts';
 
 export interface SmartContextAction {
   tx: number;
@@ -55,12 +56,28 @@ export const INTERACTIVE_TILE_REGISTRY: readonly InteractiveTileBehavior[] = [
     blocksBreakRay: true,
     smartInteractOnTap: () => true,
     inspectOnBlockedBreak: true,
+    getSmartContext: ({ world, tx, ty }) => ({
+      tx,
+      ty,
+      label: isHomeworldV2(world) ? 'Homeworld Core' : 'WorldCore',
+      verb: isHomeworldV2(world) ? 'Manage' : 'Inspect',
+      tone: 'gold',
+      actionKind: 'inspect',
+    }),
+  },
+  {
+    id: 'water_reservoir',
+    matches: (ctx) => isWaterReservoirAt(ctx.world, ctx.tx, ctx.ty),
+    isSpecialBlock: true,
+    blocksBreakRay: true,
+    smartInteractOnTap: () => true,
+    inspectOnBlockedBreak: true,
     getSmartContext: ({ tx, ty }) => ({
       tx,
       ty,
-      label: 'WorldCore',
+      label: 'Water Reservoir',
       verb: 'Inspect',
-      tone: 'gold',
+      tone: 'cyan',
       actionKind: 'inspect',
     }),
   },
@@ -317,13 +334,14 @@ export const INTERACTIVE_TILE_REGISTRY: readonly InteractiveTileBehavior[] = [
     blocksBreakRay: true,
     getSmartContext: ({ world, key, fgId, tx, ty }) => {
       const eng = world.matteragenEngines?.[key];
+      const status = getProviderStatus(eng);
       return {
         tx,
         ty,
         label: getItemDef(fgId)?.name ?? 'Matteragen',
-        verb: eng?.isReady ? 'Collect' : 'Inspect',
-        tone: eng?.isReady ? 'emerald' : 'cyan',
-        actionKind: eng?.isReady ? 'harvest' : 'inspect',
+        verb: status === 'ready' ? 'Collect' : 'Manage',
+        tone: status === 'ready' ? 'emerald' : 'cyan',
+        actionKind: status === 'ready' ? 'harvest' : 'inspect',
       };
     },
   },

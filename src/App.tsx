@@ -28,8 +28,19 @@ import { cloneGameConfig, DEFAULT_GAME_CONFIG, setActiveDatasetConfig, type Game
 import type { RiftTier } from './game/rifts.ts';
 import { syncLiveTextureOverrides } from './game/textureOverrides.ts';
 import { isFishingRodItem, isWearableHandTool, sortInventorySlots } from './game/rules.ts';
+import type { WorldState } from './game/worldGen.ts';
+import { HOMEWORLD_RESERVOIR_MAX_Y, HOMEWORLD_RESERVOIR_MIN_X } from './game/homeworld.ts';
 import type { EquippedWearables } from './game/pixelArt.ts';
-import { TitleScreen } from './components/TitleScreen.tsx';
+import {
+  APP_NAME,
+  APP_VERSION,
+  type ServerIdentityInfo,
+} from './game/version.ts';
+import {
+  TitleScreen,
+  type HostPrivateServerPayload,
+  type LocalHostSummary,
+} from './components/TitleScreen.tsx';
 import { LoadingScreen } from './components/LoadingScreen.tsx';
 import { ModeSelection } from './components/ModeSelection.tsx';
 import { TapFeedbackOverlay } from './components/TapFeedbackOverlay.tsx';
@@ -62,10 +73,6 @@ import {
   type AnnouncementManageOptions,
   type GameAnnouncement,
 } from './game/announcements.ts';
-import {
-  loadAnnouncementsFromFirestoreBackup,
-  mirrorAnnouncementSnapshotToFirestore,
-} from './lib/announcementFirestoreSync.ts';
 import { createFishingAudioHooks, soundEngine } from './game/audio.ts';
 import { hapticService } from './game/haptics.ts';
 import {
@@ -74,17 +81,30 @@ import {
   isBaitItem,
   type FishingMinigameSnapshot,
 } from './game/fishing.ts';
-import { testFirestoreConnection } from './lib/firebase.ts';
 import {
-  publishWorldPresence,
-  subscribeWorldPresence,
-  cancelPendingFirestoreSync,
-  cleanupTestingAccountFirestoreDocs,
-  flushPendingFirestoreSync,
-  scheduleUserSyncToFirestore,
-  scheduleWorldSyncToFirestore,
-  syncWorldToFirestore,
-} from './lib/firebaseSync.ts';
+  clearSupabaseBrowserSession,
+  consumeOfficialSupabaseOAuthToken,
+  isSupabaseBrowserAuthConfigured,
+  startOfficialSupabaseOAuth,
+} from './lib/supabaseClient.ts';
+
+import {
+  apiFetch,
+  clearStoredAuthToken,
+  extractJoinCodeFromLocation,
+  getActivePrivateServer,
+  getConnectionMode,
+  getCustomServerUrl,
+  getStoredAuthToken,
+  savePrivateServerHistory,
+  setActivePrivateServer,
+  setConnectionMode,
+  setCustomServerUrl,
+  setStoredAuthToken,
+  type ActivePrivateServerTarget,
+  type ConnectionMode,
+} from './lib/connectionMode.ts';
+import { localVirtualServer } from './game/offline/localVirtualServer.ts';
 
 type AppState = 'auth' | 'loading' | 'hub' | 'playing' | 'paused';
 
@@ -96,7 +116,6 @@ export interface SystemLogEntry {
   count: number;
 }
 
-const TOKEN_STORAGE_KEY = 'blockgrove_auth_token';
 const ZOOM_VIEW_STORAGE_KEY = 'alteria_zoom_view_index';
 const ZOOM_MULTIPLIER_STORAGE_KEY = 'alteria_zoom_multiplier';
 
@@ -181,10 +200,103 @@ export default function App() {
   const [appState, setAppState] = useState<AppState>('auth');
   const [leaderboardOpen, setLeaderboardOpen] = useState<boolean>(false);
   const [loadingText, setLoadingText] = useState<{ title: string; subtitle?: string }>({
-    title: 'Loading Alteria...',
+    title: `Loading ${APP_NAME}...`,
     subtitle: 'Connecting to world servers',
   });
   const [authSubmitting, setAuthSubmitting] = useState(false);
+  const [pendingJoinCode, setPendingJoinCode] = useState<string | null>(() => {
+    const code = extractJoinCodeFromLocation();
+    return code || null;
+  });
+  const [connectionMode, setConnectionModeState] = useState<ConnectionMode>(() => {
+    if (extractJoinCodeFromLocation()) {
+      setConnectionMode('private');
+      return 'private';
+    }
+    return getConnectionMode();
+  });
+  const [customServerUrl, setCustomServerUrlState] = useState<string>(() => getCustomServerUrl());
+  const [activePrivateServer, setActivePrivateServerState] = useState<ActivePrivateServerTarget | null>(
+    () => getActivePrivateServer()
+  );
+  const [serverInfo, setServerInfo] = useState<ServerIdentityInfo | null>(null);
+  const [localHostSummary, setLocalHostSummary] = useState<LocalHostSummary | null>(null);
+
+  const refreshLocalHostSummary = useCallback(async () => {
+    try {
+      const summary = await localVirtualServer.getLocalSummary();
+      setLocalHostSummary(summary);
+    } catch {
+      setLocalHostSummary(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (appState === 'auth' && connectionMode === 'offline_local') {
+      void refreshLocalHostSummary();
+    }
+  }, [appState, connectionMode, refreshLocalHostSummary]);
+
+  const handleChangeConnectionMode = useCallback(
+    (nextMode: ConnectionMode) => {
+      setConnectionMode(nextMode);
+      setConnectionModeState(nextMode);
+      setServerInfo(null);
+      setErrorMessage(null);
+      setHubPrepRecovery(null);
+      socketRef.current?.disconnect();
+      if (nextMode === 'offline_local') {
+        void refreshLocalHostSummary();
+      }
+    },
+    [refreshLocalHostSummary]
+  );
+
+  const handleSelectPrivateServer = useCallback((target: ActivePrivateServerTarget | null) => {
+    setActivePrivateServer(target);
+    setActivePrivateServerState(target);
+    if (target) {
+      savePrivateServerHistory(target);
+    }
+  }, []);
+
+  const handleChangeCustomServerUrl = useCallback((rawUrl: string) => {
+    const clean = setCustomServerUrl(rawUrl);
+    setCustomServerUrlState(clean);
+  }, []);
+
+  const handleExportLocalBackup = useCallback(async () => {
+    const json = await localVirtualServer.exportBackupJson();
+    const blob = new Blob([json], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    const dateStamp = new Date().toISOString().slice(0, 10);
+    a.href = url;
+    a.download = `alteria-offline-backup-${dateStamp}.json`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }, []);
+
+  const handleImportLocalBackup = useCallback(
+    async (jsonText: string): Promise<{ ok: boolean; message: string }> => {
+      const result = await localVirtualServer.importBackupJson(jsonText);
+      if (result.ok) {
+        clearStoredAuthToken('offline_local');
+        await refreshLocalHostSummary();
+        return {
+          ok: true,
+          message: `Restored ${result.accountCount ?? 0} profile(s) & ${result.worldCount ?? 0} world(s).`,
+        };
+      }
+      return {
+        ok: false,
+        message: result.error || 'Could not restore backup file.',
+      };
+    },
+    [refreshLocalHostSummary]
+  );
 
   // Authentication-to-Main-Menu Cinematic Transition Controller (strictly Login/Register -> Hub)
   const authTransitionControllerRef = useRef<AuthTransitionController | null>(null);
@@ -256,6 +368,8 @@ export default function App() {
   const [worldHasFishArchiveExpansion, setWorldHasFishArchiveExpansion] = useState<boolean>(false);
   const [vaultboxPlacementActive, setVaultboxPlacementActive] = useState<boolean>(false);
   const [fishArchivePlacementActive, setFishArchivePlacementActive] = useState<boolean>(false);
+  const [matteragenRelocateSource, setMatteragenRelocateSource] = useState<{ tx: number; ty: number } | null>(null);
+  const [currentWorld, setCurrentWorld] = useState<WorldState | null>(null);
   const [cropMasteryXp, setCropMasteryXp] = useState<number>(0);
   const [cropMasteryLevel, setCropMasteryLevel] = useState<number>(1);
   const [farmablockMasteryXp, setFarmablockMasteryXp] = useState<number>(0);
@@ -496,6 +610,9 @@ export default function App() {
       setPlayerName(user.playerName);
       setEmail(user.email);
       setRole(user.role);
+      if (user.serverInfo) {
+        setServerInfo(user.serverInfo);
+      }
       setOwnedWorldName(user.ownedWorldName ?? null);
       setGems(user.gems);
       setAlterbits(user.alterbits ?? 0);
@@ -539,7 +656,6 @@ export default function App() {
         setAdminBrushItemId(null);
         engineRef.current?.setAdminWorldEdit(false, null);
       }
-      scheduleUserSyncToFirestore(user, socketRef.current?.getActiveWorldName() ?? '');
     },
     [syncHotbarWithInventory]
   );
@@ -584,6 +700,10 @@ export default function App() {
   }, [fishArchivePlacementActive]);
 
   useEffect(() => {
+    engineRef.current?.setMatteragenRelocateMode(matteragenRelocateSource);
+  }, [matteragenRelocateSource]);
+
+  useEffect(() => {
     if (appState !== 'playing' && appState !== 'paused') return;
     const engine = engineRef.current;
     const socket = socketRef.current;
@@ -600,13 +720,8 @@ export default function App() {
 
   const fetchWorldsList = useCallback(async () => {
     try {
-      let token: string | null = null;
-      try {
-        token = localStorage.getItem(TOKEN_STORAGE_KEY);
-      } catch {
-        token = null;
-      }
-      const res = await fetch('/api/worlds', {
+      const token = getStoredAuthToken();
+      const res = await apiFetch('/api/worlds', {
         headers: token ? { Authorization: `Bearer ${token}` } : {},
       });
       if (res.ok) {
@@ -620,7 +735,7 @@ export default function App() {
 
   const fetchExchangeSnapshot = useCallback(async () => {
     try {
-      const res = await fetch('/api/exchange');
+      const res = await apiFetch('/api/exchange');
       if (res.ok) {
         const data = (await res.json()) as { exchange: ExchangeSnapshot };
         if (data.exchange) setExchangeSnapshot(data.exchange);
@@ -630,55 +745,24 @@ export default function App() {
     }
   }, []);
 
-  const fetchAnnouncements = useCallback(async (roleOverride?: UserRole) => {
+  const fetchAnnouncements = useCallback(async (_roleOverride?: UserRole) => {
     try {
-      let token: string | null = null;
-      try {
-        token = localStorage.getItem(TOKEN_STORAGE_KEY);
-      } catch {
-        token = null;
-      }
-      const res = await fetch('/api/announcements', {
+      const token = getStoredAuthToken();
+      const res = await apiFetch('/api/announcements', {
         headers: token ? { Authorization: `Bearer ${token}` } : undefined,
       });
       if (res.ok) {
         const data = (await res.json()) as {
           announcements?: GameAnnouncement[];
-          meta?: { initializedByAdmin?: boolean; revision?: number; updatedAt?: number };
         };
         if (Array.isArray(data.announcements)) {
           setAnnouncements(data.announcements);
-        }
-        // If server cold-booted without Cloud SQL persistence, check durable Firestore backup
-        if (data.meta && data.meta.initializedByAdmin === false) {
-          const effectiveIsAdmin = (roleOverride ?? role) === 'admin';
-          const backupItems = await loadAnnouncementsFromFirestoreBackup(effectiveIsAdmin);
-          if (backupItems.length > 0) {
-            if (effectiveIsAdmin && token) {
-              const syncRes = await fetch('/api/announcements/sync-backup', {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'application/json',
-                  Authorization: `Bearer ${token}`,
-                },
-                body: JSON.stringify({ items: backupItems }),
-              }).catch(() => null);
-              if (syncRes && syncRes.ok) {
-                const syncData = (await syncRes.json()) as { announcements?: GameAnnouncement[] };
-                if (Array.isArray(syncData.announcements)) {
-                  setAnnouncements(syncData.announcements);
-                  return;
-                }
-              }
-            }
-            setAnnouncements(backupItems);
-          }
         }
       }
     } catch {
       // ignore transient network glitch
     }
-  }, [role]);
+  }, []);
 
   const handleFishingInputLeft = useCallback((pressed: boolean) => {
     fishingInputRef.current.left = pressed;
@@ -939,8 +1023,6 @@ export default function App() {
       // ignore storage errors
     }
 
-    void testFirestoreConnection();
-
     const socket = new GameSocketClient();
     socketRef.current = socket;
 
@@ -1011,6 +1093,16 @@ export default function App() {
           payload: {},
         });
       },
+      onRelocateMatteragen: (srcTx, srcTy, dstTx, dstTy) => {
+        setMatteragenRelocateSource(null);
+        socket.send({
+          type: 'tile_action',
+          kind: 'matteragen_relocate',
+          tx: srcTx,
+          ty: srcTy,
+          payload: { targetTx: dstTx, targetTy: dstTy },
+        });
+      },
       onHazardHit: (hazard) =>
         engineRef.current?.queuePlayerAnnouncement(
           hazard === 'acid' ? 'Burned by Acid!' : 'Hit Spikes!',
@@ -1052,9 +1144,6 @@ export default function App() {
       ) {
         const ws = engine.getWorldState();
         const originWorld = ws?.name ?? null;
-        if (ws && ws.worldKind !== 'mine_shaft') {
-          void syncWorldToFirestore(ws).catch(() => {});
-        }
         cancelWorldPreloadPaintRef.current?.();
         cancelWorldPreloadPaintRef.current = null;
         pendingWorldJoinTargetRef.current = null;
@@ -1121,6 +1210,7 @@ export default function App() {
             isTestingAccount: Boolean(msg.isTestingAccount),
             riftCompletions: msg.riftCompletions ?? {},
             riftPermits: msg.riftPermits ?? {},
+            serverInfo: msg.serverInfo,
           });
           setActiveDatasetConfig(msg.gameConfig.datasets);
           setGameConfig(msg.gameConfig);
@@ -1162,11 +1252,7 @@ export default function App() {
           }
           break;
         case 'auth_error':
-          try {
-            localStorage.removeItem(TOKEN_STORAGE_KEY);
-          } catch {
-            // ignore
-          }
+          clearStoredAuthToken();
           setHubPrepRecovery(null);
           authTransitionControllerRef.current?.cancelAndReset();
           soundEngine.stopAllAuthTransitionAudio();
@@ -1207,6 +1293,7 @@ export default function App() {
           if (!isReconnectSameWorld) {
             setVaultboxPlacementActive(false);
             setFishArchivePlacementActive(false);
+            setMatteragenRelocateSource(null);
           }
           setWorldKind(msg.world.worldKind ?? 'standard');
           setMineExpiresAt(msg.world.expiresAt ?? null);
@@ -1234,12 +1321,12 @@ export default function App() {
           engine.loadWorld(msg.world, msg.players, msg.drops, {
             preserveLocalPose: isReconnectSameWorld,
           });
+          setCurrentWorld({ ...engine.getWorldState() });
           socket.updateLocalPose(engine.getLocalPose());
           if (modeRef.current !== 'paused') {
             engine.setMode('playing');
             setAppState('playing');
           }
-          scheduleWorldSyncToFirestore(msg.world);
 
           // Complete or initiate the World Shutter Transition for non-reconnect world entries & warps
           if (!isReconnectSameWorld) {
@@ -1363,12 +1450,53 @@ export default function App() {
             setWorldOwner(msg.worldLock?.ownerName ?? null);
             setWorldOwnerId(msg.worldLock?.ownerId ?? null);
           }
+          setCurrentWorld({ ...engine.getWorldState() });
           setInspectInfo((cur) => {
             if (cur && cur.tx === msg.tx && cur.ty === msg.ty) {
-              engine.emitInspectAt(msg.tx, msg.ty);
+              engine.emitInspectAt(msg.tx, msg.ty, true);
             }
             return cur;
           });
+          break;
+        case 'world_resized':
+          if (engine.getWorldState().name === msg.world.name) {
+            engine.applyWorldResized(msg.world);
+            setCurrentWorld({ ...engine.getWorldState() });
+            setServerRevision((prev) => Math.max(prev, msg.world.revision ?? 0));
+            setWorldXp(msg.world.worldXp ?? 0);
+            setWorldLevel(msg.world.worldLevel ?? 1);
+            setWorldCoreTokens(msg.world.coreTokens ?? 0);
+            if (msg.notice) {
+              engine.queuePlayerAnnouncement(msg.notice, 'gold');
+            }
+          }
+          break;
+        case 'homeworld_state_updated':
+          if (engine.getWorldState().name === msg.worldName) {
+            engine.applyHomeworldStateUpdate({
+              homeworldSchemaVersion: msg.homeworldSchemaVersion,
+              sizeTier: msg.sizeTier,
+              buildWidth: msg.buildWidth,
+              buildHeight: msg.buildHeight,
+              fertilityLevel: msg.fertilityLevel,
+              powerCapacityLevel: msg.powerCapacityLevel,
+              reservoir: msg.reservoir,
+              coreTokens: msg.coreTokens,
+              worldLevel: msg.worldLevel,
+              worldXp: msg.worldXp,
+              revision: msg.revision,
+            });
+            setCurrentWorld({ ...engine.getWorldState() });
+            if (typeof msg.revision === 'number') {
+              setServerRevision((prev) => Math.max(prev, msg.revision));
+            }
+            if (typeof msg.coreTokens === 'number') setWorldCoreTokens(msg.coreTokens);
+            if (typeof msg.worldLevel === 'number') setWorldLevel(msg.worldLevel);
+            if (typeof msg.worldXp === 'number') setWorldXp(msg.worldXp);
+            if (msg.notice) {
+              engine.queuePlayerAnnouncement(msg.notice, 'emerald');
+            }
+          }
           break;
         case 'fluid_delta':
           engine.applyFluidDeltas(msg.deltas);
@@ -1394,6 +1522,9 @@ export default function App() {
           setFarmablockMasteryLevel(msg.farmablockMasteryLevel ?? 1);
           setRole(msg.role);
           setEmail(msg.email);
+          if (msg.serverInfo) {
+            setServerInfo(msg.serverInfo);
+          }
           if (msg.ownedWorldName !== undefined) {
             setOwnedWorldName(msg.ownedWorldName ?? null);
           }
@@ -1421,43 +1552,6 @@ export default function App() {
           engine.setActiveBuffs(msg.activeBuffs ?? []);
           if (msg.isTestingAccount !== undefined) {
             isTestingAccountRef.current = Boolean(msg.isTestingAccount);
-          }
-          if (playerIdRef.current && !isTestingAccountRef.current) {
-            scheduleUserSyncToFirestore(
-              {
-                playerId: playerIdRef.current,
-                playerName: playerNameRef.current,
-                email: msg.email,
-                role: msg.role,
-                ownedWorldName: msg.ownedWorldName ?? null,
-                gems: msg.gems,
-                alterbits: msg.alterbits ?? 0,
-                pixobytes: msg.pixobytes ?? 0,
-                xp: msg.xp,
-                level: msg.level,
-                cropMasteryXp: msg.cropMasteryXp ?? 0,
-                cropMasteryLevel: msg.cropMasteryLevel ?? 1,
-                farmablockMasteryXp: msg.farmablockMasteryXp ?? 0,
-                farmablockMasteryLevel: msg.farmablockMasteryLevel ?? 1,
-                inventory: cleanInv,
-                maxInventorySlots: msg.maxInventorySlots,
-                equipped: safeEquipped,
-                stats: { ...DEFAULT_STATS, ...(msg.stats ?? {}) },
-                claimedAchievements: msg.claimedAchievements ?? [],
-                friends: msg.friends ?? [],
-                incomingRequests: msg.incomingRequests ?? [],
-                favoriteWorlds: msg.favoriteWorlds?.length ? msg.favoriteWorlds : ['NEXUS'],
-                recentWorlds: msg.recentWorlds?.length ? msg.recentWorlds : ['NEXUS'],
-                activeBuffs: msg.activeBuffs ?? [],
-                unclaimedWl: msg.unclaimedWl ?? 0,
-                hasClaimedStarterLootbox: msg.hasClaimedStarterLootbox,
-                fishingScore: msg.fishingScore ?? 0,
-                isTestingAccount: isTestingAccountRef.current,
-                riftCompletions: msg.riftCompletions,
-                riftPermits: msg.riftPermits,
-              },
-              socketRef.current?.getActiveWorldName() ?? ''
-            );
           }
           if (msg.notice) engine.queuePlayerAnnouncement(msg.notice, 'info');
           break;
@@ -1682,9 +1776,6 @@ export default function App() {
         case 'world_kicked': {
           const ws = engine.getWorldState();
           const originWorld = ws?.name ?? null;
-          if (ws && ws.worldKind !== 'mine_shaft') {
-            void syncWorldToFirestore(ws).catch(() => {});
-          }
           cancelWorldPreloadPaintRef.current?.();
           cancelWorldPreloadPaintRef.current = null;
           pendingWorldJoinTargetRef.current = null;
@@ -1717,9 +1808,6 @@ export default function App() {
         case 'session_kicked': {
           const ws = engine.getWorldState();
           const originWorld = ws?.name ?? null;
-          if (ws && ws.worldKind !== 'mine_shaft') {
-            void syncWorldToFirestore(ws).catch(() => {});
-          }
           cancelWorldPreloadPaintRef.current?.();
           cancelWorldPreloadPaintRef.current = null;
           pendingWorldJoinTargetRef.current = null;
@@ -1727,15 +1815,17 @@ export default function App() {
           setWorldTransitionActive(false);
           setWorldExitHubPendingRunId(null);
           globalOverlayStack.clear();
-          if (msg.reason === 'other_device' || msg.reason === 'session_expired') {
-            try {
-              localStorage.removeItem(TOKEN_STORAGE_KEY);
-            } catch {
-              // ignore
-            }
+          if (
+            msg.reason === 'other_device' ||
+            msg.reason === 'session_expired' ||
+            msg.reason === 'kicked_from_server' ||
+            msg.reason === 'banned_from_server'
+          ) {
+            clearStoredAuthToken();
             setInspectInfo(null);
             setPublicProfile(null);
             setWorldEntities(null);
+            setServerInfo(null);
             if (fishingControllerRef.current) {
               fishingControllerRef.current.forceReset();
               fishingInputRef.current = { left: false, right: false };
@@ -1750,7 +1840,11 @@ export default function App() {
               title:
                 msg.reason === 'other_device'
                   ? 'Active Login Transferred'
-                  : 'Session Expired',
+                  : msg.reason === 'banned_from_server'
+                    ? 'Banned From Server'
+                    : msg.reason === 'kicked_from_server'
+                      ? 'Removed From Server'
+                      : 'Session Expired',
               message: msg.message,
               category: 'session',
               originWorldName: originWorld,
@@ -1774,18 +1868,20 @@ export default function App() {
 
     void fetchAnnouncements();
 
-    // Restore existing session token if stored
-    let savedToken: string | null = null;
-    try {
-      savedToken = localStorage.getItem(TOKEN_STORAGE_KEY);
-    } catch {
-      savedToken = null;
-    }
+    // Restore existing session token if stored for the active connection mode (skip auto-restore when arriving via ?join= or Supabase OAuth callback)
+    const joinViaUrl = extractJoinCodeFromLocation();
+    const hasSupabaseOAuthRedirect =
+      typeof window !== 'undefined' &&
+      getConnectionMode() === 'official' &&
+      (window.location.search.includes('code=') ||
+        window.location.hash.includes('access_token=') ||
+        window.location.hash.includes('refresh_token='));
+    const savedToken = joinViaUrl || hasSupabaseOAuthRedirect ? '' : getStoredAuthToken();
 
     if (savedToken) {
       setLoadingText({ title: 'Restoring Session...', subtitle: 'Verifying your explorer credentials' });
       setAppState('loading');
-      fetch('/api/auth/me', {
+      apiFetch('/api/auth/me', {
         headers: { Authorization: `Bearer ${savedToken}` },
       })
         .then(async (r) => {
@@ -1793,34 +1889,34 @@ export default function App() {
           const data = (await r.json()) as {
             ok?: boolean;
             user?: AuthUserProfile;
+            serverInfo?: ServerIdentityInfo;
             gameConfig?: GameConfig;
             announcements?: GameAnnouncement[];
           };
           if (!data.ok || !data.user || !data.gameConfig) {
             throw new Error('expired');
           }
-          applyUserProfile(data.user);
+          if (data.serverInfo) {
+            setServerInfo(data.serverInfo);
+          }
+          applyUserProfile({ ...data.user, serverInfo: data.serverInfo ?? data.user.serverInfo });
           setGameConfig(data.gameConfig);
           if (Array.isArray(data.announcements)) {
             setAnnouncements(data.announcements);
           }
           engine.applyGameConfig(data.gameConfig);
-          socket.connectWithToken(savedToken!);
+          socket.connectWithToken(savedToken);
           await Promise.all([fetchWorldsList(), fetchExchangeSnapshot(), fetchAnnouncements()]);
           const params = new URLSearchParams(window.location.search);
           if (params.get('autostart') === '1') {
-            setLoadingText({ title: 'Entering NEXUS...', subtitle: 'Syncing 100×60 Sci-Fi Hub' });
+            setLoadingText({ title: 'Entering NEXUS...', subtitle: 'Syncing Sci-Fi Hub' });
             socket.joinWorld('NEXUS');
           } else {
             setAppState('hub');
           }
         })
         .catch(() => {
-          try {
-            localStorage.removeItem(TOKEN_STORAGE_KEY);
-          } catch {
-            // ignore
-          }
+          clearStoredAuthToken();
           setAppState('auth');
         });
     }
@@ -2049,11 +2145,7 @@ export default function App() {
 
   const finishAuthSuccess = useCallback(
     async (token: string, user: AuthUserProfile, cfg: GameConfig, cinematicRunId?: number) => {
-      try {
-        localStorage.setItem(TOKEN_STORAGE_KEY, token);
-      } catch {
-        // ignore storage error
-      }
+      setStoredAuthToken(token);
       const controller = authTransitionControllerRef.current;
       const isCinematicRun =
         typeof cinematicRunId === 'number' &&
@@ -2095,6 +2187,79 @@ export default function App() {
     [prepareAuthenticatedHub]
   );
 
+  // Consume Official Server Supabase OAuth callback (?code= or hash tokens) on initial redirect return
+  const supabaseOAuthHandledRef = useRef(false);
+  useEffect(() => {
+    if (supabaseOAuthHandledRef.current) return;
+    if (typeof window === 'undefined' || getConnectionMode() !== 'official') return;
+    const hasOAuthRedirect =
+      window.location.search.includes('code=') ||
+      window.location.hash.includes('access_token=') ||
+      window.location.hash.includes('refresh_token=');
+    if (!hasOAuthRedirect) return;
+    supabaseOAuthHandledRef.current = true;
+
+    let cancelled = false;
+    setAuthSubmitting(true);
+    setErrorMessage(null);
+    setLoadingText({
+      title: 'Official Server Sign-In...',
+      subtitle: 'Verifying Supabase OAuth session',
+    });
+    setAppState('loading');
+
+    void (async () => {
+      try {
+        const accessToken = await consumeOfficialSupabaseOAuthToken();
+        if (cancelled) return;
+        if (!accessToken) {
+          setErrorMessage('Supabase OAuth sign-in did not return an active session.');
+          setAppState('auth');
+          setAuthSubmitting(false);
+          return;
+        }
+        const res = await apiFetch('/api/auth/supabase', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            'Content-Type': 'application/json',
+          },
+        });
+        const data = await res.json();
+        await clearSupabaseBrowserSession();
+        if (cancelled) return;
+        if (!res.ok || !data.ok) {
+          setErrorMessage(data.message ?? 'Supabase OAuth sign-in failed.');
+          setAppState('auth');
+          setAuthSubmitting(false);
+          return;
+        }
+        const resolvedServerInfo = (data.serverInfo ?? data.user?.serverInfo ?? null) as ServerIdentityInfo | null;
+        if (resolvedServerInfo) {
+          setServerInfo(resolvedServerInfo);
+        }
+        await finishAuthSuccess(
+          data.token,
+          { ...data.user, serverInfo: resolvedServerInfo ?? undefined },
+          data.gameConfig
+        );
+      } catch {
+        if (!cancelled) {
+          setErrorMessage('Could not complete Supabase OAuth sign-in with the Official Server.');
+          setAppState('auth');
+        }
+      } finally {
+        if (!cancelled) {
+          setAuthSubmitting(false);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [finishAuthSuccess]);
+
   const handleRetryHubPreparation = useCallback(async () => {
     const current = hubPrepRecoveryRef.current;
     if (!current || current.retrying) return;
@@ -2126,15 +2291,10 @@ export default function App() {
   const handleManageAnnouncement = useCallback(
     async (opts: AnnouncementManageOptions) => {
       soundEngine.uiClick();
-      let token: string | null = null;
-      try {
-        token = localStorage.getItem(TOKEN_STORAGE_KEY);
-      } catch {
-        token = null;
-      }
+      const token = getStoredAuthToken();
       if (token) {
         try {
-          const res = await fetch('/api/announcements', {
+          const res = await apiFetch('/api/announcements', {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
@@ -2154,7 +2314,6 @@ export default function App() {
             setAnnouncements(data.announcements);
             if (data.notice) showToast(data.notice);
             if (data.broadcastBanner) showBroadcastBanner(data.broadcastBanner);
-            void mirrorAnnouncementSnapshotToFirestore(data.announcements, data.deletedId);
             return;
           }
           if (data?.message) {
@@ -2193,7 +2352,11 @@ export default function App() {
   }, []);
 
   const handleLogin = useCallback(
-    async (identifier: string, password: string) => {
+    async (
+      identifier: string,
+      password: string,
+      privateAccess?: { roomPassword?: string; inviteCode?: string }
+    ) => {
       const controller = authTransitionControllerRef.current;
       if (controller?.isActive()) return;
       soundEngine.uiClick();
@@ -2204,10 +2367,15 @@ export default function App() {
       setErrorMessage(null);
       setHubPrepRecovery(null);
       try {
-        const res = await fetch('/api/auth/login', {
+        const res = await apiFetch('/api/auth/login', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ identifier, password }),
+          body: JSON.stringify({
+            identifier,
+            password,
+            ...(privateAccess?.roomPassword ? { roomPassword: privateAccess.roomPassword } : {}),
+            ...(privateAccess?.inviteCode ? { inviteCode: privateAccess.inviteCode } : {}),
+          }),
         });
         const data = await res.json();
         if (!res.ok || !data.ok) {
@@ -2215,17 +2383,44 @@ export default function App() {
           controller?.markAuthFailed(runId, performance.now());
           return;
         }
-        await finishAuthSuccess(data.token, data.user, data.gameConfig, runId);
+        const resolvedServerInfo = (data.serverInfo ?? data.user?.serverInfo ?? null) as ServerIdentityInfo | null;
+        if (resolvedServerInfo) {
+          setServerInfo(resolvedServerInfo);
+          if (resolvedServerInfo.serverType === 'private_hosted') {
+            handleSelectPrivateServer({
+              serverId: resolvedServerInfo.serverId,
+              serverName: resolvedServerInfo.serverName,
+              ownerName: resolvedServerInfo.ownerName,
+              accessMode: resolvedServerInfo.accessMode,
+              inviteCode: resolvedServerInfo.inviteCode,
+              maxPlayers: resolvedServerInfo.maxPlayers,
+              motd: resolvedServerInfo.motd,
+            });
+          }
+        }
+        await finishAuthSuccess(
+          data.token,
+          { ...data.user, serverInfo: resolvedServerInfo ?? undefined },
+          data.gameConfig,
+          runId
+        );
       } catch {
-        setErrorMessage('Unable to reach server. Please try again.');
+        setErrorMessage(
+          'Unable to reach online server. Check your connection or switch to Offline Local Host.'
+        );
         controller?.markAuthFailed(runId, performance.now());
       }
     },
-    [finishAuthSuccess, startAuthCinematicLaunch]
+    [finishAuthSuccess, handleSelectPrivateServer, startAuthCinematicLaunch]
   );
 
   const handleRegister = useCallback(
-    async (regEmail: string, username: string, password: string) => {
+    async (
+      regEmail: string,
+      username: string,
+      password: string,
+      privateAccess?: { roomPassword?: string; inviteCode?: string }
+    ) => {
       const controller = authTransitionControllerRef.current;
       if (controller?.isActive()) return;
       soundEngine.uiClick();
@@ -2236,10 +2431,16 @@ export default function App() {
       setErrorMessage(null);
       setHubPrepRecovery(null);
       try {
-        const res = await fetch('/api/auth/register', {
+        const res = await apiFetch('/api/auth/register', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ email: regEmail, username, password }),
+          body: JSON.stringify({
+            email: regEmail,
+            username,
+            password,
+            ...(privateAccess?.roomPassword ? { roomPassword: privateAccess.roomPassword } : {}),
+            ...(privateAccess?.inviteCode ? { inviteCode: privateAccess.inviteCode } : {}),
+          }),
         });
         const data = await res.json();
         if (!res.ok || !data.ok) {
@@ -2247,14 +2448,102 @@ export default function App() {
           controller?.markAuthFailed(runId, performance.now());
           return;
         }
-        await finishAuthSuccess(data.token, data.user, data.gameConfig, runId);
+        const resolvedServerInfo = (data.serverInfo ?? data.user?.serverInfo ?? null) as ServerIdentityInfo | null;
+        if (resolvedServerInfo) {
+          setServerInfo(resolvedServerInfo);
+          if (resolvedServerInfo.serverType === 'private_hosted') {
+            handleSelectPrivateServer({
+              serverId: resolvedServerInfo.serverId,
+              serverName: resolvedServerInfo.serverName,
+              ownerName: resolvedServerInfo.ownerName,
+              accessMode: resolvedServerInfo.accessMode,
+              inviteCode: resolvedServerInfo.inviteCode,
+              maxPlayers: resolvedServerInfo.maxPlayers,
+              motd: resolvedServerInfo.motd,
+            });
+          }
+        }
+        await finishAuthSuccess(
+          data.token,
+          { ...data.user, serverInfo: resolvedServerInfo ?? undefined },
+          data.gameConfig,
+          runId
+        );
       } catch {
-        setErrorMessage('Unable to reach server. Please try again.');
+        setErrorMessage(
+          'Unable to reach online server. Check your connection or switch to Offline Local Host.'
+        );
         controller?.markAuthFailed(runId, performance.now());
       }
     },
-    [finishAuthSuccess, startAuthCinematicLaunch]
+    [finishAuthSuccess, handleSelectPrivateServer, startAuthCinematicLaunch]
   );
+
+  const handleHostPrivateServer = useCallback(
+    async (payload: HostPrivateServerPayload) => {
+      const controller = authTransitionControllerRef.current;
+      if (controller?.isActive()) return;
+      soundEngine.uiClick();
+      const runId = startAuthCinematicLaunch('register');
+      if (runId === null) return;
+
+      setAuthSubmitting(true);
+      setErrorMessage(null);
+      setHubPrepRecovery(null);
+      try {
+        const res = await apiFetch('/api/servers/create', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          setErrorMessage(data.message ?? 'Could not create private server.');
+          controller?.markAuthFailed(runId, performance.now());
+          return;
+        }
+        const createdInfo = (data.serverInfo ?? data.user?.serverInfo ?? null) as ServerIdentityInfo | null;
+        if (createdInfo) {
+          setConnectionMode('private');
+          setConnectionModeState('private');
+          handleSelectPrivateServer({
+            serverId: createdInfo.serverId,
+            serverName: createdInfo.serverName,
+            ownerName: createdInfo.ownerName,
+            accessMode: createdInfo.accessMode,
+            inviteCode: createdInfo.inviteCode,
+            maxPlayers: createdInfo.maxPlayers,
+            motd: createdInfo.motd,
+          });
+          setServerInfo(createdInfo);
+          setStoredAuthToken(data.token, 'private', createdInfo.serverId);
+        }
+        await finishAuthSuccess(
+          data.token,
+          { ...data.user, serverInfo: createdInfo ?? undefined },
+          data.gameConfig,
+          runId
+        );
+      } catch {
+        setErrorMessage('Could not reach host server to provision your private server.');
+        controller?.markAuthFailed(runId, performance.now());
+      }
+    },
+    [finishAuthSuccess, handleSelectPrivateServer, startAuthCinematicLaunch]
+  );
+
+  const handleSupabaseOAuth = useCallback(async (provider: 'google' = 'google') => {
+    soundEngine.uiClick();
+    setErrorMessage(null);
+    if (getConnectionMode() !== 'official') {
+      setErrorMessage('Supabase OAuth sign-in is only supported on the Official Server.');
+      return;
+    }
+    const res = await startOfficialSupabaseOAuth(provider);
+    if (!res.ok) {
+      setErrorMessage(res.message);
+    }
+  }, []);
 
   const handleEnterWorld = useCallback(
     (targetWorldName: string) => {
@@ -2303,11 +2592,6 @@ export default function App() {
     setInspectInfo(null);
     engineRef.current?.clearInputs();
 
-    if (isTestingAccountRef.current) {
-      cancelPendingFirestoreSync();
-    } else {
-      void flushPendingFirestoreSync();
-    }
     socketRef.current?.leaveWorld({ cleanupTemporary: true });
     void fetchWorldsList();
 
@@ -2326,21 +2610,12 @@ export default function App() {
 
   const handleSignOut = useCallback(async () => {
     const isTesting = isTestingAccountRef.current;
-    if (isTesting) {
-      await cleanupTestingAccountFirestoreDocs().catch(() => {});
-    } else {
-      await flushPendingFirestoreSync();
-    }
+    void clearSupabaseBrowserSession();
     socketRef.current?.leaveWorld({ cleanupTemporary: true });
-    let token: string | null = null;
-    try {
-      token = localStorage.getItem(TOKEN_STORAGE_KEY);
-      localStorage.removeItem(TOKEN_STORAGE_KEY);
-    } catch {
-      token = null;
-    }
+    const token = getStoredAuthToken();
+    clearStoredAuthToken();
     if (token) {
-      await fetch('/api/auth/logout', {
+      await apiFetch('/api/auth/logout', {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${token}`,
@@ -2358,6 +2633,7 @@ export default function App() {
     setAdminBrushItemId(null);
     engineRef.current?.setAdminWorldEdit(false, null);
     setRole('player');
+    setServerInfo(null);
     setOwnedWorldName(null);
     setLeaderboardOpen(false);
     setHubPrepRecovery(null);
@@ -2460,48 +2736,6 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [handleSelectItem, handleTapPrimarySlot, hotbarItemIds]);
 
-  // Live Firestore world presence heartbeat & subscription when in a world
-  useEffect(() => {
-    if ((appState !== 'playing' && appState !== 'paused') || !worldName) return;
-
-    const unsubPresence = subscribeWorldPresence(worldName, () => {
-      // Presence listener keeps Firestore live collection active
-    });
-
-    const publishNow = (online: boolean) => {
-      const pose = engineRef.current?.getLocalPose();
-      void publishWorldPresence({
-        worldName,
-        playerName,
-        x: pose?.x ?? coords.tx * TILE_SIZE,
-        y: pose?.y ?? coords.ty * TILE_SIZE,
-        level,
-        online,
-      }).catch(() => {});
-    };
-
-    const onPageHidePresence = () => {
-      publishNow(false);
-    };
-    window.addEventListener('pagehide', onPageHidePresence);
-
-    publishNow(true);
-    const interval = window.setInterval(() => {
-      publishNow(true);
-      const ws = engineRef.current?.getWorldState();
-      if (ws && ws.worldKind !== 'mine_shaft') {
-        scheduleWorldSyncToFirestore(ws);
-      }
-    }, 8000);
-
-    return () => {
-      window.removeEventListener('pagehide', onPageHidePresence);
-      window.clearInterval(interval);
-      unsubPresence();
-      publishNow(false);
-    };
-  }, [appState, coords.tx, coords.ty, level, playerName, worldName]);
-
   return (
     <main className="relative w-full h-full overflow-hidden bg-[#0b1622]">
       {/* Isolated Canvas2D World Mount */}
@@ -2545,8 +2779,22 @@ export default function App() {
       {appState === 'auth' && !hubPrepRecovery && (
         <div ref={authStageRef} className="fixed inset-0 z-20 pointer-events-none">
           <TitleScreen
+            connectionMode={connectionMode}
+            onChangeConnectionMode={handleChangeConnectionMode}
+            customServerUrl={customServerUrl}
+            onChangeCustomServerUrl={handleChangeCustomServerUrl}
+            activePrivateServer={activePrivateServer}
+            onSelectPrivateServer={handleSelectPrivateServer}
+            pendingJoinCode={pendingJoinCode}
+            onClearPendingJoinCode={() => setPendingJoinCode(null)}
+            localHostSummary={localHostSummary}
+            onExportLocalBackup={handleExportLocalBackup}
+            onImportLocalBackup={handleImportLocalBackup}
             onLogin={handleLogin}
             onRegister={handleRegister}
+            onHostPrivateServer={handleHostPrivateServer}
+            onSupabaseOAuth={handleSupabaseOAuth}
+            supabaseOAuthReady={isSupabaseBrowserAuthConfigured()}
             errorMessage={errorMessage}
             submitting={authSubmitting}
           />
@@ -2586,6 +2834,26 @@ export default function App() {
             connected={connected}
             announcements={announcements}
             toastMessage={toastMessage}
+            serverInfo={serverInfo}
+            appVersion={APP_VERSION}
+            onServerInfoUpdated={(next) => {
+              setServerInfo(next);
+              if (next.serverType === 'private_hosted') {
+                const updatedTarget: ActivePrivateServerTarget = {
+                  serverId: next.serverId,
+                  serverName: next.serverName,
+                  ownerName: next.ownerName,
+                  accessMode: next.accessMode,
+                  inviteCode: next.inviteCode,
+                  maxPlayers: next.maxPlayers,
+                  motd: next.motd,
+                };
+                setActivePrivateServer(updatedTarget);
+                setActivePrivateServerState(updatedTarget);
+                savePrivateServerHistory(updatedTarget);
+              }
+            }}
+            onNotify={showToast}
             onManageAnnouncement={handleManageAnnouncement}
             onReconnectNow={() => socketRef.current?.reconnectNow()}
             onEnterWorld={handleEnterWorld}
@@ -2688,6 +2956,8 @@ export default function App() {
           worldHasFishArchiveExpansion={worldHasFishArchiveExpansion}
           vaultboxPlacementActive={vaultboxPlacementActive}
           fishArchivePlacementActive={fishArchivePlacementActive}
+          matteragenRelocateActive={matteragenRelocateSource !== null}
+          currentWorld={currentWorld}
           playerCount={playerCount}
           coords={coords}
           gems={gems}
@@ -2828,9 +3098,26 @@ export default function App() {
           onCancelWorldCoreVaultboxPlacement={() => setVaultboxPlacementActive(false)}
           onStartWorldCoreFishArchivePlacement={() => {
             setVaultboxPlacementActive(false);
+            setMatteragenRelocateSource(null);
             setFishArchivePlacementActive(true);
           }}
           onCancelWorldCoreFishArchivePlacement={() => setFishArchivePlacementActive(false)}
+          onOpenHomeworldOverview={() => engineRef.current?.openHomeworldOverview()}
+          onOpenReservoir={() =>
+            engineRef.current?.emitInspectAt(
+              HOMEWORLD_RESERVOIR_MIN_X,
+              HOMEWORLD_RESERVOIR_MAX_Y,
+              false,
+              'edit'
+            )
+          }
+          onInspectTileCoords={(tx, ty) => engineRef.current?.emitInspectAt(tx, ty, false, 'edit')}
+          onStartMatteragenRelocatePick={(tx, ty) => {
+            setVaultboxPlacementActive(false);
+            setFishArchivePlacementActive(false);
+            setMatteragenRelocateSource({ tx, ty });
+          }}
+          onCancelMatteragenRelocate={() => setMatteragenRelocateSource(null)}
           onEnterMyWorld={() => handleEnterWorld(ownedWorldName || 'NEXUS')}
           onTrashInventoryItem={(opts) =>
             socketRef.current?.send({ type: 'trash_inventory_item', ...opts })

@@ -42,7 +42,7 @@ export function handleVendorActionService(
     if (!account.hasClaimedStarterLootbox) {
       return {
         ok: false,
-        message: 'Conjure your personal 50×40 world at the Realm Steward and break your Starter Supply Lootbox first!',
+        message: 'Conjure your personal Homeworld Sanctuary at the Realm Steward and break your Starter Supply Lootbox first!',
       };
     }
     ctx.addInventory(account, ITEM_IDS.FARMING_HOE, 1);

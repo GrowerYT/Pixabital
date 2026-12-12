@@ -6,7 +6,7 @@ import {
   sortFishingLeaderboardEntries,
   type FishingLeaderboardRecord,
 } from '../game/fishing.ts';
-import { fetchFishingLeaderboardFromFirestore } from '../lib/firebaseSync.ts';
+import { apiFetch } from '../lib/connectionMode.ts';
 import { FisherPointIcon } from './FisherPointIcon.tsx';
 import { WindowCloseButton } from './WindowCloseButton.tsx';
 
@@ -20,7 +20,7 @@ export interface LeaderboardModalProps {
 const MAX_LEADERBOARD_ROWS = 100;
 
 async function fetchServerFishingLeaderboard(limit = MAX_LEADERBOARD_ROWS): Promise<FishingLeaderboardRecord[]> {
-  const res = await fetch(`/api/leaderboard/fishing?limit=${limit}`, {
+  const res = await apiFetch(`/api/leaderboard/fishing?limit=${limit}`, {
     headers: { Accept: 'application/json' },
   });
   if (!res.ok) {
@@ -40,45 +40,6 @@ async function fetchServerFishingLeaderboard(limit = MAX_LEADERBOARD_ROWS): Prom
   }));
 }
 
-function mergeLeaderboardSources(
-  firestoreEntries: FishingLeaderboardRecord[],
-  serverEntries: FishingLeaderboardRecord[]
-): FishingLeaderboardRecord[] {
-  const byKey = new Map<string, FishingLeaderboardRecord>();
-
-  const upsert = (entry: FishingLeaderboardRecord) => {
-    const cleanUid = entry.uid.trim();
-    const cleanName = entry.playerName.trim() || 'Explorer';
-    const key = cleanUid || `name:${cleanName.toLowerCase()}`;
-    const existing = byKey.get(key);
-    if (!existing) {
-      byKey.set(key, {
-        uid: cleanUid,
-        playerName: cleanName,
-        fishingScore: roundFishingScoreFp(entry.fishingScore),
-        fishCaught: Math.max(0, Math.floor(entry.fishCaught || 0)),
-        updatedAt: entry.updatedAt,
-      });
-      return;
-    }
-    byKey.set(key, {
-      uid: existing.uid || cleanUid,
-      playerName: cleanName || existing.playerName,
-      fishingScore: Math.max(
-        roundFishingScoreFp(existing.fishingScore),
-        roundFishingScoreFp(entry.fishingScore)
-      ),
-      fishCaught: Math.max(existing.fishCaught || 0, Math.floor(entry.fishCaught || 0)),
-      updatedAt: Math.max(existing.updatedAt ?? 0, entry.updatedAt ?? 0) || undefined,
-    });
-  };
-
-  for (const e of firestoreEntries) upsert(e);
-  for (const e of serverEntries) upsert(e);
-
-  return sortFishingLeaderboardEntries(Array.from(byKey.values())).slice(0, MAX_LEADERBOARD_ROWS);
-}
-
 export const LeaderboardModal: React.FC<LeaderboardModalProps> = ({
   open,
   currentPlayerId,
@@ -92,28 +53,18 @@ export const LeaderboardModal: React.FC<LeaderboardModalProps> = ({
   const loadLeaderboard = useCallback(async () => {
     setLoading(true);
     setError(null);
-    const [fsResult, apiResult] = await Promise.allSettled([
-      fetchFishingLeaderboardFromFirestore(MAX_LEADERBOARD_ROWS),
-      fetchServerFishingLeaderboard(MAX_LEADERBOARD_ROWS),
-    ]);
-
-    const fsEntries = fsResult.status === 'fulfilled' ? fsResult.value : [];
-    const apiEntries = apiResult.status === 'fulfilled' ? apiResult.value : [];
-
-    if (fsResult.status === 'rejected' && apiResult.status === 'rejected') {
+    try {
+      const apiEntries = await fetchServerFishingLeaderboard(MAX_LEADERBOARD_ROWS);
+      setEntries(sortFishingLeaderboardEntries(apiEntries).slice(0, MAX_LEADERBOARD_ROWS));
+    } catch (err) {
       const reason =
-        fsResult.reason instanceof Error
-          ? fsResult.reason.message
-          : apiResult.reason instanceof Error
-            ? apiResult.reason.message
-            : 'Unable to load the Fishing Global Leaderboard right now.';
+        err instanceof Error
+          ? err.message
+          : 'Unable to load the Fishing Global Leaderboard right now.';
       setError(reason);
+    } finally {
       setLoading(false);
-      return;
     }
-
-    setEntries(mergeLeaderboardSources(fsEntries, apiEntries));
-    setLoading(false);
   }, []);
 
   useEffect(() => {

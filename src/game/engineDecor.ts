@@ -1,12 +1,18 @@
 import { TILE_SIZE } from './constants.ts';
 import {
   ATM_MIN_INTERVAL_MS,
-  getEffectiveMatteragenIntervalMs,
   getItemDef,
 } from './catalog.ts';
 import { getEntrancePortalFrameSprite } from './pixelArt.ts';
 import { getPlantGrowthState } from './rules.ts';
 import { COSMIC_AETHER_CANVAS, COSMIC_CANVAS_FONTS } from './uiTheme.ts';
+import {
+  ATM_POWER_MILLI_UNITS,
+  formatPowerUnits,
+  getEffectiveMatteragenCycleMs,
+  getEffectiveMatteragenPowerMilliUnits,
+  getProviderStatus,
+} from './homeworld.ts';
 import type {
   AtmMachineRecord,
   MatteragenRecord,
@@ -167,17 +173,27 @@ export function drawGeneratorProgressPopup(
   viewCssW: number
 ) {
   const wallNowMs = Date.now();
-  const engLevel = Math.max(1, engine.level || 1);
-  const engName = `${getItemDef(engine.typeId)?.name ?? 'Generator'} · Lv.${engLevel}`;
-  const intervalMs = getEffectiveMatteragenIntervalMs(engine.typeId, engLevel);
-  const remainingMs = Math.max(0, engine.lastHarvestMs + intervalMs - wallNowMs);
-  const isReady = Boolean(engine.isReady || remainingMs <= 0);
+  const status = getProviderStatus(engine);
+  const cycleLv = Math.max(1, engine.cycleEfficiencyLevel ?? 1);
+  const energyLv = Math.max(1, engine.energeticEfficiencyLevel ?? 1);
+  const engName = getItemDef(engine.typeId)?.name ?? 'Matteragen';
+  const intervalMs = getEffectiveMatteragenCycleMs(engine.typeId, cycleLv);
+  const drawU = formatPowerUnits(getEffectiveMatteragenPowerMilliUnits(engine.typeId, energyLv));
   const dropTotal = (engine.storedDrops ?? []).reduce((sum, d) => sum + (d?.count || 0), 0);
-  const statusLabel = isReady
-    ? `READY! Punch to Collect${dropTotal > 0 ? ` (${dropTotal} Items)` : ''}`
-    : `Cycle: ${formatRemainingCycleLabel(remainingMs)}`;
+  let statusLabel: string;
+  if (status === 'ready') {
+    statusLabel = `READY! Punch or Tap (${dropTotal} Items)`;
+  } else if (status === 'active') {
+    const remainingMs = Math.max(0, (engine.cycleStartedAtMs || engine.lastHarvestMs) + intervalMs - wallNowMs);
+    statusLabel =
+      remainingMs <= 0
+        ? 'Finalizing Cycle...'
+        : `Active (${drawU} U) · ${formatRemainingCycleLabel(remainingMs)}`;
+  } else {
+    statusLabel = `IDLE · Tap to Activate (${drawU} U)`;
+  }
 
-  drawBlockProgressCard(ctx, engName, statusLabel, isReady, centerX, bottomY, viewCssW);
+  drawBlockProgressCard(ctx, engName, statusLabel, status === 'ready', centerX, bottomY, viewCssW);
 }
 
 export function drawAtmProgressPopup(
@@ -188,17 +204,24 @@ export function drawAtmProgressPopup(
   viewCssW: number
 ) {
   const wallNowMs = Date.now();
+  const status = getProviderStatus(atm);
   const intervalMs = Math.max(ATM_MIN_INTERVAL_MS, atm.intervalMs || ATM_MIN_INTERVAL_MS);
-  const remainingMs = Math.max(0, atm.lastHarvestMs + intervalMs - wallNowMs);
-  const isReady = Boolean(atm.isReady);
   const gemsReady = Math.max(5, Math.round(atm.storedGems || 0));
-  const statusLabel = isReady
-    ? `READY! Punch to Collect (+${gemsReady} Gems)`
-    : remainingMs <= 0
-      ? 'Synthesizing Gems...'
-      : `Next Payout: ${formatRemainingCycleLabel(remainingMs)}`;
+  const atmU = formatPowerUnits(ATM_POWER_MILLI_UNITS);
+  let statusLabel: string;
+  if (status === 'ready') {
+    statusLabel = `READY! Punch to Collect (+${gemsReady} Gems)`;
+  } else if (status === 'active') {
+    const remainingMs = Math.max(0, (atm.cycleStartedAtMs || atm.lastHarvestMs) + intervalMs - wallNowMs);
+    statusLabel =
+      remainingMs <= 0
+        ? 'Synthesizing Gems...'
+        : `Active (${atmU} U) · ${formatRemainingCycleLabel(remainingMs)}`;
+  } else {
+    statusLabel = `IDLE · Tap to Activate (${atmU} U)`;
+  }
 
-  drawBlockProgressCard(ctx, 'ATM Machine', statusLabel, isReady, centerX, bottomY, viewCssW);
+  drawBlockProgressCard(ctx, 'ATM Machine', statusLabel, status === 'ready', centerX, bottomY, viewCssW);
 }
 
 export function drawPlayerAnnouncements(

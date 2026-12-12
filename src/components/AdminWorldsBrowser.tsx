@@ -2,6 +2,7 @@ import React, { useState, useEffect, useMemo, useRef } from 'react';
 import type { WorldSummary, AdminPlayerProfile } from '../game/network.ts';
 import type { DeviceOrientation } from '../game/orientation.ts';
 import { isOpeningFrameTickLocked, openingFrameTick } from '../game/openingFrameTick.ts';
+import { apiFetch, getStoredAuthToken } from '../lib/connectionMode.ts';
 import {
   Globe,
   User,
@@ -139,13 +140,8 @@ export const AdminWorldsBrowser: React.FC<AdminWorldsBrowserProps> = ({
   const fetchWorldsFromServer = async () => {
     setLoadingWorlds(true);
     try {
-      let token = '';
-      try {
-        token = localStorage.getItem('blockgrove_auth_token') || '';
-      } catch {
-        token = '';
-      }
-      const res = await fetch('/api/worlds', {
+      const token = getStoredAuthToken();
+      const res = await apiFetch('/api/worlds', {
         headers: token ? { Authorization: `Bearer ${token}` } : {},
       });
       if (res.ok) {
@@ -182,17 +178,12 @@ export const AdminWorldsBrowser: React.FC<AdminWorldsBrowserProps> = ({
     setOwnerProfile(null);
 
     try {
-      let token = '';
-      try {
-        token = localStorage.getItem('blockgrove_auth_token') || '';
-      } catch {
-        token = '';
-      }
+      const token = getStoredAuthToken();
       const params = new URLSearchParams();
       if (targetId) params.set('id', targetId);
       else if (targetName) params.set('name', targetName);
 
-      const res = await fetch(`/api/admin/player-profile?${params.toString()}`, {
+      const res = await apiFetch(`/api/admin/player-profile?${params.toString()}`, {
         headers: token ? { Authorization: `Bearer ${token}` } : {},
       });
 

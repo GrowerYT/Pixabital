@@ -2,16 +2,14 @@ import React, { lazy, Suspense, useEffect, useState } from 'react';
 import { useGameActions } from '../../contexts/GameActionsContext.tsx';
 import {
   CROP_SPECS,
-  getEffectiveMatteragenIntervalMs,
   getItemDef,
-  getMatteragenBranch,
   isCropItem,
   ITEM_IDS,
-  MATTERAGEN_UPGRADE_COSTS,
 } from '../../game/catalog.ts';
 import type { GameConfig } from '../../game/config.ts';
 import type { TileInspectInfo } from '../../game/engine.ts';
 import { formatHudNumber } from '../../game/format.ts';
+import { getHomeworldPowerSummary } from '../../game/homeworld.ts';
 import type { InventorySlot, UserRole, WorldSummary } from '../../game/network.ts';
 import { isOpeningFrameTickLocked, openingFrameTick } from '../../game/openingFrameTick.ts';
 import { getItemIconUrl, getNpcPortraitUrl } from '../../game/pixelArt.ts';
@@ -24,7 +22,7 @@ import {
   VAULTBOX_UPGRADE_MIN_LEVEL,
   worldXpForNextLevel,
 } from '../../game/rules.ts';
-import { NEXUS_DOOR_DESTINATIONS } from '../../game/worldGen.ts';
+import { NEXUS_DOOR_DESTINATIONS, type WorldState } from '../../game/worldGen.ts';
 import { AnimatedCurrencyValue } from '../AnimatedCurrencyValue.tsx';
 import { DigiBitsIcon } from '../DigiBitsIcon.tsx';
 import { PixobyteIcon } from '../PixobyteIcon.tsx';
@@ -32,10 +30,13 @@ import { WindowCloseButton } from '../WindowCloseButton.tsx';
 import { DisplayBlockModal } from './DisplayBlockModal.tsx';
 import { FishArchiveModal } from './FishArchiveModal.tsx';
 import { GuestbookModal } from './GuestbookModal.tsx';
+import { HomeworldOverviewModal } from './HomeworldOverviewModal.tsx';
 import { MannequinModal } from './MannequinModal.tsx';
 import { HudLazyFallback } from './HudLazyFallback.tsx';
+import { ProviderManagementModal } from './ProviderManagementModal.tsx';
 import { RiftTerminalModal } from './RiftTerminalModal.tsx';
 import { ScenicModulatorModal } from './ScenicModulatorModal.tsx';
+import { WaterReservoirModal } from './WaterReservoirModal.tsx';
 
 const BytomergeTerminalModal = lazy(() =>
   import('../BytomergeTerminalModal.tsx').then((m) => ({ default: m.BytomergeTerminalModal }))
@@ -108,8 +109,12 @@ export interface TileInspectModalProps {
   onRefreshWorlds: () => void;
   onJoinWorld: (name: string) => void;
   onCreateWorld: (name: string, terraBlast: boolean) => void;
+  currentWorld?: WorldState | null;
   onStartWorldCoreVaultboxPlacement?: () => void;
   onStartWorldCoreFishArchivePlacement?: () => void;
+  onOpenReservoir?: () => void;
+  onInspectTileCoords?: (tx: number, ty: number) => void;
+  onStartMatteragenRelocatePick?: (tx: number, ty: number) => void;
   onOpenExchange: () => void;
 }
 
@@ -147,8 +152,12 @@ export const TileInspectModal: React.FC<TileInspectModalProps> = ({
   onRefreshWorlds,
   onJoinWorld,
   onCreateWorld,
+  currentWorld = null,
   onStartWorldCoreVaultboxPlacement,
   onStartWorldCoreFishArchivePlacement,
+  onOpenReservoir,
+  onInspectTileCoords,
+  onStartMatteragenRelocatePick,
   onOpenExchange,
 }) => {
   const { dispatchTileAction, makeTxId } = useGameActions();
@@ -253,6 +262,72 @@ export const TileInspectModal: React.FC<TileInspectModalProps> = ({
         riftPermits={riftPermits}
         isAdminBypass={role === 'admin'}
         onRiftAction={(action, tier) => onRiftAction?.(action, tier)}
+        onClose={onDismissInspect}
+      />
+    );
+  }
+
+  if (inspectInfo.isWaterReservoir) {
+    const canManageReservoir = Boolean(
+      isAdminBypass || worldOwnerId === playerId || currentWorld?.worldLock?.ownerId === playerId
+    );
+    return (
+      <WaterReservoirModal
+        reservoir={currentWorld?.reservoir ?? inspectInfo.reservoir}
+        worldName={worldName}
+        canManage={canManageReservoir}
+        alterbits={alterbits}
+        pixobytes={pixobytes}
+        onClose={onDismissInspect}
+      />
+    );
+  }
+
+  if (inspectInfo.isWorldCore && inspectInfo.worldLock && inspectInfo.isHomeworldV2 && currentWorld) {
+    return (
+      <HomeworldOverviewModal
+        world={currentWorld}
+        worldLock={inspectInfo.worldLock}
+        coreTx={inspectInfo.tx}
+        coreTy={inspectInfo.ty}
+        playerId={playerId}
+        role={role}
+        adminWorldEdit={adminWorldEdit}
+        worldXp={worldXp}
+        worldLevel={worldLevel}
+        worldCoreTokens={worldCoreTokens}
+        worldHasFurnaceExpansion={worldHasFurnaceExpansion}
+        worldHasVaultboxExpansion={worldHasVaultboxExpansion}
+        worldHasFishArchiveExpansion={worldHasFishArchiveExpansion}
+        playerCount={playerCount}
+        alterbits={alterbits}
+        pixobytes={pixobytes}
+        gameConfig={gameConfig}
+        onStartWorldCoreVaultboxPlacement={onStartWorldCoreVaultboxPlacement}
+        onStartWorldCoreFishArchivePlacement={onStartWorldCoreFishArchivePlacement}
+        onOpenReservoir={() => onOpenReservoir?.()}
+        onInspectTileCoords={(tx, ty) => onInspectTileCoords?.(tx, ty)}
+        onClose={onDismissInspect}
+      />
+    );
+  }
+
+  if (inspectInfo.matteragenEngine) {
+    const canManageGen = Boolean(isAdminBypass || worldOwnerId === playerId || !worldOwnerId);
+    const liveEng =
+      currentWorld?.matteragenEngines?.[`${inspectInfo.tx},${inspectInfo.ty}`] ??
+      inspectInfo.matteragenEngine;
+    return (
+      <ProviderManagementModal
+        engine={liveEng}
+        world={currentWorld}
+        tx={inspectInfo.tx}
+        ty={inspectInfo.ty}
+        nowMs={nowMs}
+        canManage={canManageGen}
+        alterbits={alterbits}
+        worldCoreTokens={worldCoreTokens}
+        onStartRelocatePick={(sx, sy) => onStartMatteragenRelocatePick?.(sx, sy)}
         onClose={onDismissInspect}
       />
     );
@@ -541,7 +616,7 @@ export const TileInspectModal: React.FC<TileInspectModalProps> = ({
                 </button>
               </div>
               <p className="text-xs sm:text-sm text-[#ecf6ff] leading-relaxed">
-                &ldquo;Greetings, <strong className="font-bold text-[#7dd3fc]">{playerName}</strong>. I oversee all personal 50×40 sovereign worlds anchored to the Nexus.&rdquo;
+                &ldquo;Greetings, <strong className="font-bold text-[#7dd3fc]">{playerName}</strong>. I oversee all personal expandable Homeworld Sanctuaries anchored to the Nexus.&rdquo;
               </p>
             </div>
           </div>
@@ -549,10 +624,10 @@ export const TileInspectModal: React.FC<TileInspectModalProps> = ({
           <div className="hud-subpanel p-4 flex flex-col gap-3">
             <div className="flex items-center justify-between text-xs sm:text-sm">
               <span className="font-bold text-[#5eead4]">
-                My Realm ({myRealms.length}/1)
+                My Homeworld ({myRealms.length}/1)
               </span>
               <span className="text-xs text-[#96b7d8]">
-                50×40 Personal World Sanctuary
+                Expandable Homeworld Sanctuary (Up to 80×60)
               </span>
             </div>
             {myRealms.map((realm) => (
@@ -1670,143 +1745,17 @@ export const TileInspectModal: React.FC<TileInspectModalProps> = ({
         </Suspense>
       )}
 
-      {/* Matteragen Engine Panel (Claim via Interact UI + -5% time/upgrade) */}
-      {inspectInfo.matteragenEngine && (() => {
-        const eng = inspectInfo.matteragenEngine;
-        const engDef = getItemDef(eng.typeId);
-        const branch = getMatteragenBranch(eng.typeId);
-        const intervalMs = getEffectiveMatteragenIntervalMs(eng.typeId, eng.level);
-        const elapsedMs = Math.max(0, nowMs - (eng.lastHarvestMs || eng.placedAtMs || nowMs));
-        const remSec = Math.max(0, Math.ceil((intervalMs - elapsedMs) / 1000));
-        const remMin = Math.floor(remSec / 60);
-        const remS = remSec % 60;
-        const pct = Math.min(100, Math.round((elapsedMs / Math.max(1, intervalMs)) * 100));
-        const nextCost = MATTERAGEN_UPGRADE_COSTS[eng.level];
-        const isEngInactive = eng.active === false;
-        const canManageGen = Boolean(
-          isAdminBypass ||
-            worldOwnerId === playerId ||
-            !worldOwnerId
-        );
-        return (
-          <div
-            data-testid="matteragen-panel"
-            className="border-t border-[#2c537e]/60 pt-2 flex flex-col gap-2"
-          >
-            <div className="flex items-center justify-between gap-2">
-              <span className="font-pixel text-[10px] text-[#38bdf8]">
-                {engDef?.name ?? 'Matteragen Engine'}
-              </span>
-              <span className="px-1.5 py-0.5 rounded-[6px] bg-[#3b2506]/80 border border-[#f5b942]/60 text-[10px] font-mono-num font-bold text-[#fde68a]">
-                LV. {eng.level}/5
-              </span>
-            </div>
-            <div className="flex items-center justify-between text-[10px] text-[#96b7d8]">
-              <span className="uppercase font-bold text-[#ecf6ff]">{branch}</span>
-              <span
-                className={`font-mono-num font-bold ${
-                  isEngInactive
-                    ? 'text-[#fca5a5]'
-                    : eng.isReady
-                      ? 'text-[#6ee7b7]'
-                      : 'text-[#38bdf8]'
-                }`}
-              >
-                {isEngInactive ? 'INACTIVE' : eng.isReady ? 'DONE / READY' : 'IN PROGRESS'}
-              </span>
-            </div>
-            {isEngInactive ? (
-              <div className="rounded-[8px] bg-[#1e1b2e]/85 border border-[#64748b]/60 p-2 text-[11px] text-[#cbd5e1]">
-                Chamber Inactive &amp; Hollow — Power ON to start particle beaming.
-              </div>
-            ) : eng.isReady ? (
-              <div className="rounded-[8px] bg-[#052e16]/80 border border-[#34d399]/70 p-2 flex flex-col gap-1.5">
-                <span className="font-pixel text-[10px] text-[#6ee7b7]">
-                  READY! PUNCH GENERATOR TO COLLECT!
-                </span>
-                <div className="flex flex-wrap gap-1.5 text-[11px] font-mono-num text-[#6ee7b7]">
-                  {(eng.storedDrops ?? []).map((d, idx) => (
-                    <span
-                      key={idx}
-                      className="flex items-center gap-1 rounded-[6px] bg-[#071122] px-1.5 py-0.5 border border-[#34d399]/60 text-[#ecf6ff]"
-                    >
-                      <img
-                        src={getItemIconUrl(d.itemId)}
-                        alt={getItemDef(d.itemId)?.name ?? 'Block'}
-                        className="w-4 h-4 pixelated"
-                        referrerPolicy="no-referrer"
-                      />
-                      <span>
-                        {d.count}× {getItemDef(d.itemId)?.name ?? `#${d.itemId}`}
-                      </span>
-                    </span>
-                  ))}
-                </div>
-              </div>
-            ) : (
-              <div className="hud-subpanel p-2 flex flex-col gap-1">
-                <div className="flex items-center justify-between text-[11px]">
-                  <span className="text-[#96b7d8]">Generating</span>
-                  <span className="font-mono-num font-bold text-[#38bdf8]">
-                    {remMin}m {String(remS).padStart(2, '0')}s
-                  </span>
-                </div>
-                <div className="h-2 rounded-[6px] bg-[#060d1b] border border-[#2c537e] overflow-hidden">
-                  <div className="h-full rounded-[4px] bg-[#38bdf8] transition-[width]" style={{ width: `${pct}%` }} />
-                </div>
-              </div>
-            )}
-            {canManageGen && (
-              <button
-                type="button"
-                data-testid="matteragen-power-toggle"
-                onClick={() =>
-                  dispatchTileAction('toggle_generator', inspectInfo.tx, inspectInfo.ty, {
-                    generatorKind: 'matteragen',
-                    active: isEngInactive,
-                  })
-                }
-                className={`pixel-btn w-full !py-1.5 !text-[10px] ${
-                  isEngInactive ? 'pixel-btn-emerald' : 'pixel-btn-primary'
-                }`}
-              >
-                {isEngInactive ? 'Power ON (Start Synthesis)' : 'Switch to Inactive Standby'}
-              </button>
-            )}
-            <div className="flex items-center justify-between text-[10px] rounded-[8px] bg-[#0a2540]/85 border border-[#38bdf8]/45 px-2 py-1">
-              <span className="text-[#cbdcf0] font-semibold">Core Tokens</span>
-              <span className="font-mono-num font-bold text-[#7dd3fc]">
-                {formatHudNumber(worldCoreTokens)}
-              </span>
-            </div>
-            {eng.level < 5 && nextCost ? (
-              <button
-                type="button"
-                data-testid="upgrade-matteragen-btn"
-                disabled={worldCoreTokens < nextCost}
-                onClick={() =>
-                  dispatchTileAction('upgrade_matteragen', inspectInfo.tx, inspectInfo.ty, {})
-                }
-                className="pixel-btn pixel-btn-gold w-full disabled:opacity-45 !text-[10px]"
-              >
-                Upgrade LV. {eng.level + 1} ({formatHudNumber(nextCost)} Tokens)
-              </button>
-            ) : (
-              <span className="text-center font-pixel text-[9px] text-[#fde68a]">
-                MAX LV. 5
-              </span>
-            )}
-          </div>
-        );
-      })()}
-
       {/* ATM Machine Panel */}
       {inspectInfo.atmMachine && (
         <Suspense fallback={<HudLazyFallback label="Loading ATM..." />}>
           <AtmPanel
-            atm={inspectInfo.atmMachine}
+            atm={
+              currentWorld?.atmMachines?.[`${inspectInfo.tx},${inspectInfo.ty}`] ??
+              inspectInfo.atmMachine
+            }
             nowMs={nowMs}
             canManage={Boolean(isAdminBypass || worldOwnerId === playerId || !worldOwnerId)}
+            powerSummary={currentWorld ? getHomeworldPowerSummary(currentWorld) : null}
             onToggleActive={(active) =>
               dispatchTileAction('toggle_generator', inspectInfo.tx, inspectInfo.ty, {
                 generatorKind: 'atm',

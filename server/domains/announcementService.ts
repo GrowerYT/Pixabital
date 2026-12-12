@@ -181,7 +181,7 @@ export class AnnouncementStoreService {
   }
 
   /**
-   * Hydrates announcements from Cloud SQL app_state on server startup.
+   * Hydrates announcements from Supabase Postgres app_state/announcements on server startup.
    * Always supersedes uninitialized cold-boot defaults regardless of local disk state.
    */
   hydrateFromRemote(rawRemoteState: unknown): boolean {
@@ -200,8 +200,8 @@ export class AnnouncementStoreService {
   }
 
   /**
-   * Allows restoring from a durable cloud backup (e.g. Firestore alterbitrealmsserver-db)
-   * ONLY when the server is still on uninitialized cold-boot defaults (e.g. SQL offline on fresh deploy).
+   * Allows restoring from an admin-provided durable backup
+   * ONLY when the server is still on uninitialized cold-boot defaults.
    */
   restoreFromDurableBackupIfUninitialized(
     items: readonly GameAnnouncement[],
@@ -231,7 +231,7 @@ export class AnnouncementStoreService {
     }
   }
 
-  private persistAll(): void {
+  private persistAll(deletedId?: string): void {
     this.envelope = {
       ...this.envelope,
       items: normalizeAnnouncementOrder(this.envelope.items).slice(0, MAX_STORED_ANNOUNCEMENTS),
@@ -243,6 +243,7 @@ export class AnnouncementStoreService {
         revision: this.envelope.revision,
         updatedAt: this.envelope.updatedAt,
         initializedByAdmin: this.envelope.initializedByAdmin,
+        ...(deletedId ? { deletedId } : {}),
       });
     }
   }
@@ -296,7 +297,7 @@ export class AnnouncementStoreService {
         updatedAt: nowMs,
         initializedByAdmin: true,
       };
-      this.persistAll();
+      this.persistAll(extra?.deletedId);
       return {
         ok: true,
         announcements: this.getAllAnnouncements(),

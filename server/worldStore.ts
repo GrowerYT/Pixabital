@@ -71,6 +71,34 @@ import {
   type LiquidPoolInfo,
 } from '../src/game/fluids.ts';
 import {
+  ATM_POWER_MILLI_UNITS,
+  HOMEWORLD_CORE_X,
+  HOMEWORLD_CORE_Y,
+  HOMEWORLD_SCHEMA_VERSION,
+  createDefaultReservoirState,
+  createMatteragenInstanceId,
+  getEffectiveMatteragenCycleMs,
+  getFertilityLevelSpec,
+  getMatteragenCycleLevel,
+  getMatteragenYieldLevel,
+  getProviderStatus,
+  getReservoirCapacitySpec,
+  getWorldSizeTierSpec,
+  isHomeworldV2,
+  normalizeAtmRecord,
+  normalizeMatteragenRecord,
+  rollMatteragenYieldV2,
+  syncReservoirState,
+  type MatteragenUpgradeTrack,
+} from '../src/game/homeworld.ts';
+import {
+  relocateMatteragenService,
+  toggleProviderActiveService,
+  upgradeHomeworldTrackService,
+  upgradeMatteragenTrackService,
+  upgradeReservoirService,
+} from './domains/homeworldService.ts';
+import {
   addMasteryXp,
   addWorldXp,
   addXp,
@@ -187,15 +215,20 @@ import type {
   WorldEntityDescriptor,
   WorldSummary,
 } from '../src/game/network.ts';
-import { isCloudSqlConfigured } from '../src/db/index.ts';
-import { adminDb } from '../src/lib/firebase-admin.ts';
+import { isSupabasePostgresConfigured } from '../src/db/index.ts';
 import {
+  DEFAULT_SESSION_TTL_MS,
   deletePlayerSnapshotFromSql,
   deleteTestingSnapshotsFromSql,
   deleteWorldSnapshotFromSql,
   loadAllSnapshotsFromSql,
+  revokeAccountSessionsInSql,
+  revokeSessionInSql,
+  syncAccountToSql,
+  syncAnnouncementsToSql,
   syncAppStateToSql,
   syncPlayerSnapshotToSql,
+  syncSessionToSql,
   syncWorldSnapshotToSql,
 } from '../src/db/users.ts';
 import type { EquippedWearables } from '../src/game/pixelArt.ts';
@@ -303,6 +336,7 @@ export interface CredentialRecord {
   usernameLower: string;
   passwordHash: string; // salt:hash
   role: UserRole;
+  supabaseAuthUid?: string;
   createdAt: number;
 }
 
@@ -310,6 +344,7 @@ export interface SessionRecord {
   token: string;
   accountId: string;
   createdAt: number;
+  expiresAt?: number;
 }
 
 interface TileDamageState {
@@ -357,20 +392,24 @@ export interface LiveWorld {
   lastActiveAt?: number;
 }
 
+export interface WorldStoreOptions {
+  serverId?: string;
+  dataDir?: string;
+  enableDatabaseSync?: boolean;
+  seedDefaultAccounts?: boolean;
+}
+
 const IS_TEST_RUNTIME = Boolean(
   process.env.VITEST || process.env.NODE_TEST_CONTEXT || process.env.NODE_ENV === 'test'
 );
 
-const DATA_DIR = IS_TEST_RUNTIME
+const DEFAULT_DATA_DIR = IS_TEST_RUNTIME
   ? path.join(os.tmpdir(), 'blockgrove-vitest-data')
   : path.resolve(process.cwd(), 'data');
-const WORLDS_DIR = path.join(DATA_DIR, 'worlds');
-const PLAYERS_DIR = path.join(DATA_DIR, 'players');
-const ACCOUNTS_FILE = path.join(DATA_DIR, 'accounts.json');
-const SESSIONS_FILE = path.join(DATA_DIR, 'sessions.json');
-const CONFIG_FILE = path.join(DATA_DIR, 'game-config.json');
-const EXCHANGE_FILE = path.join(DATA_DIR, 'exchange.json');
-const ANNOUNCEMENTS_FILE = path.join(DATA_DIR, 'announcements.json');
+
+export function getDefaultDataRootDir(): string {
+  return DEFAULT_DATA_DIR;
+}
 
 const PROTECTED_CORE_WORLDS = new Set<string>([
   'NEXUS',
@@ -456,6 +495,20 @@ const DEFAULT_STATS: Record<PlayerStatKey, number> = {
 };
 
 export class AuthoritativeWorldStore {
+  readonly serverId: string;
+  readonly createdAt: number = Date.now();
+  readonly dataDir: string;
+  readonly worldsDir: string;
+  readonly playersDir: string;
+  readonly accountsFile: string;
+  readonly sessionsFile: string;
+  readonly configFile: string;
+  readonly exchangeFile: string;
+  readonly announcementsFile: string;
+  readonly homeworldV2MigrationFile: string;
+  readonly enableDatabaseSync: boolean;
+  readonly shouldSeedDefaultAccounts: boolean;
+
   private worlds = new Map<string, LiveWorld>();
   private players = new Map<string, PlayerAccount>();
   private credentials: CredentialRecord[] = [];
@@ -467,11 +520,7 @@ export class AuthoritativeWorldStore {
     totalWlBurned: 0,
     totalGemsCleared: 0,
   };
-  private readonly announcementService = new AnnouncementStoreService({
-    filePath: ANNOUNCEMENTS_FILE,
-    isSqlConfigured: () => isCloudSqlConfigured(),
-    syncSql: (key, value) => syncAppStateToSql(key, value),
-  });
+  private readonly announcementService: AnnouncementStoreService;
   private lastPunchAt = new Map<string, number>();
   private lastChatAt = new Map<string, number>();
   private lastKnownPositions = new Map<string, { pose: ResumePosition; savedAt: number }>();
@@ -540,9 +589,45 @@ export class AuthoritativeWorldStore {
       this.recordPlayerPose(worldName, playerId, pose),
   };
 
-  constructor() {
-    fs.mkdirSync(WORLDS_DIR, { recursive: true });
-    fs.mkdirSync(PLAYERS_DIR, { recursive: true });
+  private homeworldV2MigrationReady: boolean;
+
+  isSqlSyncEnabled(): boolean {
+    return this.enableDatabaseSync && isSupabasePostgresConfigured();
+  }
+
+  private resolveRoleForStore(
+    currentRole: UserRole | undefined,
+    identity: { email?: string; username?: string }
+  ): UserRole {
+    if (!this.shouldSeedDefaultAccounts) {
+      return currentRole === 'admin' ? 'admin' : 'player';
+    }
+    return resolvePrivilegedRole(currentRole, identity);
+  }
+
+  constructor(options: WorldStoreOptions = {}) {
+    this.serverId = (options.serverId || 'official').trim() || 'official';
+    this.dataDir = path.resolve(options.dataDir ?? DEFAULT_DATA_DIR);
+    this.worldsDir = path.join(this.dataDir, 'worlds');
+    this.playersDir = path.join(this.dataDir, 'players');
+    this.accountsFile = path.join(this.dataDir, 'accounts.json');
+    this.sessionsFile = path.join(this.dataDir, 'sessions.json');
+    this.configFile = path.join(this.dataDir, 'game-config.json');
+    this.exchangeFile = path.join(this.dataDir, 'exchange.json');
+    this.announcementsFile = path.join(this.dataDir, 'announcements.json');
+    this.homeworldV2MigrationFile = path.join(this.dataDir, 'homeworld-v2-migration.json');
+    this.enableDatabaseSync = options.enableDatabaseSync ?? this.serverId === 'official';
+    this.shouldSeedDefaultAccounts = options.seedDefaultAccounts ?? this.serverId === 'official';
+    this.homeworldV2MigrationReady = IS_TEST_RUNTIME || !this.enableDatabaseSync;
+
+    this.announcementService = new AnnouncementStoreService({
+      filePath: this.announcementsFile,
+      isSqlConfigured: () => this.isSqlSyncEnabled(),
+      syncSql: (key, value) => syncAppStateToSql(key, value),
+    });
+
+    fs.mkdirSync(this.worldsDir, { recursive: true });
+    fs.mkdirSync(this.playersDir, { recursive: true });
 
     const catalogCheck = validateCatalogReferences();
     if (!catalogCheck.valid) {
@@ -555,8 +640,10 @@ export class AuthoritativeWorldStore {
     this.loadGameConfig();
     this.loadExchange();
     this.announcementService.loadFromDiskOnly();
-    this.seedDefaultAccounts();
-    if (!IS_TEST_RUNTIME) {
+    if (this.shouldSeedDefaultAccounts) {
+      this.seedDefaultAccounts();
+    }
+    if (!IS_TEST_RUNTIME && this.shouldSeedDefaultAccounts) {
       const purged = this.purgeAllTestingAccountsAndWorlds();
       if (purged.deletedAccounts > 0 || purged.deletedWorlds > 0) {
         console.log(
@@ -574,14 +661,22 @@ export class AuthoritativeWorldStore {
   }
 
   /**
-   * Hydrates credentials, sessions, config, exchange, players, and worlds from Cloud SQL
-   * so ephemeral container restarts never lose saved user progress or personal worlds.
+   * Hydrates accounts, sessions, config, exchange, players, announcements, and worlds from
+   * Supabase Postgres so ephemeral container restarts never lose saved user progress or personal worlds.
+   * On an empty/fresh Supabase database, seeds and persists default Official Server records.
    */
   async hydrateFromDatabase(): Promise<{ usersHydrated: number; worldsHydrated: number }> {
-    if (!isCloudSqlConfigured()) {
+    if (!this.isSqlSyncEnabled()) {
       return { usersHydrated: 0, worldsHydrated: 0 };
     }
-    const { userProfiles, worldStates, appStates } = await loadAllSnapshotsFromSql();
+    const {
+      accounts: sqlAccounts,
+      sessions: sqlSessions,
+      userProfiles,
+      worldStates,
+      announcementRows,
+      appStates,
+    } = await loadAllSnapshotsFromSql();
 
     const sqlPurgeUserIds = new Set<string>();
     const sqlPurgeWorldNames = new Set<string>();
@@ -600,12 +695,21 @@ export class AuthoritativeWorldStore {
     }
     keptAccountIds.add('admin_gamedev');
 
-    // 1. Credentials (skip & flag testing accounts)
-    let sqlCredsHadTesting = false;
-    const sqlCreds = appStates.credentials?.items;
-    if (Array.isArray(sqlCreds)) {
+    // 1. Credentials from normalized accounts table (+ legacy app_state fallback if present)
+    const combinedSqlCreds: CredentialRecord[] = [...sqlAccounts];
+    if (Array.isArray(appStates.credentials?.items)) {
+      for (const rawCred of appStates.credentials.items as CredentialRecord[]) {
+        if (!rawCred?.accountId || !rawCred?.usernameLower) continue;
+        if (!combinedSqlCreds.some((c) => c.accountId === rawCred.accountId)) {
+          combinedSqlCreds.push(rawCred);
+        }
+      }
+    }
+
+    let nonTestingSqlCredCount = 0;
+    if (combinedSqlCreds.length > 0) {
       let credChanged = false;
-      for (const rawCred of sqlCreds as CredentialRecord[]) {
+      for (const rawCred of combinedSqlCreds) {
         if (!rawCred?.accountId || !rawCred?.usernameLower) continue;
         if (
           isTestingAccountIdentity({
@@ -616,20 +720,23 @@ export class AuthoritativeWorldStore {
           })
         ) {
           sqlPurgeUserIds.add(rawCred.accountId);
-          sqlCredsHadTesting = true;
           continue;
         }
+        nonTestingSqlCredCount += 1;
         keptAccountIds.add(rawCred.accountId);
-        const exists = this.credentials.some(
+        const existingIdx = this.credentials.findIndex(
           (c) => c.accountId === rawCred.accountId || c.usernameLower === rawCred.usernameLower
         );
-        if (!exists) {
+        if (existingIdx === -1) {
           this.credentials.push(rawCred);
+          credChanged = true;
+        } else if (rawCred.supabaseAuthUid && !this.credentials[existingIdx].supabaseAuthUid) {
+          this.credentials[existingIdx].supabaseAuthUid = rawCred.supabaseAuthUid;
           credChanged = true;
         }
       }
       if (credChanged) {
-        fs.writeFileSync(ACCOUNTS_FILE, JSON.stringify(this.credentials, null, 2), 'utf8');
+        fs.writeFileSync(this.accountsFile, JSON.stringify(this.credentials, null, 2), 'utf8');
       }
     }
 
@@ -648,7 +755,7 @@ export class AuthoritativeWorldStore {
       }
       keptAccountIds.add(parsed.id);
       keptAccountIds.add(row.uid);
-      const diskPath = path.join(PLAYERS_DIR, `${this.safeFileId(parsed.id)}.json`);
+      const diskPath = path.join(this.playersDir, `${this.safeFileId(parsed.id)}.json`);
       const existingDisk = fs.existsSync(diskPath) ? this.loadPlayerById(parsed.id) : null;
       const score = (a: PlayerAccount | null) =>
         a ? a.level * 100000 + a.xp + a.gems + a.inventory.length * 100 + (a.hasClaimedStarterLootbox ? 500 : 0) : -1;
@@ -659,34 +766,48 @@ export class AuthoritativeWorldStore {
       }
     }
 
-    // 3. Sessions (skip sessions belonging to testing or deleted accounts)
-    let sqlSessionsHadTesting = false;
-    const sqlSessions = appStates.sessions?.items;
-    if (Array.isArray(sqlSessions)) {
-      let sessChanged = false;
-      for (const s of sqlSessions as SessionRecord[]) {
+    // 3. Sessions from normalized sessions table (+ legacy app_state fallback if present)
+    const nowMs = Date.now();
+    const combinedSqlSessions: SessionRecord[] = [...sqlSessions];
+    if (Array.isArray(appStates.sessions?.items)) {
+      for (const s of appStates.sessions.items as SessionRecord[]) {
         if (!s?.token || !s?.accountId) continue;
+        if (!combinedSqlSessions.some((existing) => existing.token === s.token)) {
+          combinedSqlSessions.push(s);
+        }
+      }
+    }
+
+    if (combinedSqlSessions.length > 0) {
+      let sessChanged = false;
+      for (const s of combinedSqlSessions) {
+        if (!s?.token || !s?.accountId) continue;
+        if (s.expiresAt && s.expiresAt <= nowMs) continue;
         if (sqlPurgeUserIds.has(s.accountId) || !keptAccountIds.has(s.accountId)) {
-          sqlSessionsHadTesting = true;
           continue;
         }
         if (!this.sessions.has(s.token)) {
-          this.sessions.set(s.token, s);
+          this.sessions.set(s.token, {
+            token: s.token,
+            accountId: s.accountId,
+            createdAt: s.createdAt || nowMs,
+            expiresAt: s.expiresAt ?? (s.createdAt || nowMs) + DEFAULT_SESSION_TTL_MS,
+          });
           sessChanged = true;
         }
       }
       if (sessChanged) {
         const arr = Array.from(this.sessions.values()).slice(-500);
-        fs.writeFileSync(SESSIONS_FILE, JSON.stringify(arr), 'utf8');
+        fs.writeFileSync(this.sessionsFile, JSON.stringify(arr), 'utf8');
       }
     }
 
     // 4. Game Config, Exchange & Announcements
-    if (appStates.game_config && !fs.existsSync(CONFIG_FILE)) {
+    if (appStates.game_config && !fs.existsSync(this.configFile)) {
       this.gameConfig = sanitizeGameConfig(appStates.game_config as Partial<GameConfig>);
-      fs.writeFileSync(CONFIG_FILE, JSON.stringify(this.gameConfig, null, 2), 'utf8');
+      fs.writeFileSync(this.configFile, JSON.stringify(this.gameConfig, null, 2), 'utf8');
     }
-    if (appStates.exchange && !fs.existsSync(EXCHANGE_FILE)) {
+    if (appStates.exchange && !fs.existsSync(this.exchangeFile)) {
       const rawEx = appStates.exchange as Partial<ExchangeSnapshot>;
       this.exchangeState = {
         listings: Array.isArray(rawEx.listings) ? rawEx.listings : [],
@@ -694,10 +815,12 @@ export class AuthoritativeWorldStore {
         totalWlBurned: Number(rawEx.totalWlBurned ?? 0),
         totalGemsCleared: Number(rawEx.totalGemsCleared ?? 0),
       };
-      fs.writeFileSync(EXCHANGE_FILE, JSON.stringify(this.exchangeState, null, 2), 'utf8');
+      fs.writeFileSync(this.exchangeFile, JSON.stringify(this.exchangeState, null, 2), 'utf8');
     }
     if (appStates.announcements) {
       this.announcementService.hydrateFromRemote(appStates.announcements);
+    } else if (announcementRows.length > 0) {
+      this.announcementService.hydrateFromRemote(announcementRows);
     }
 
     // 5. Worlds (skip & flag temporary/testing worlds while protecting core + real player worlds)
@@ -733,7 +856,7 @@ export class AuthoritativeWorldStore {
         continue;
       }
       const hydrated = this.hydrateWorldDefaults(rawWorld);
-      const diskPath = path.join(WORLDS_DIR, `${hydrated.name}.json`);
+      const diskPath = path.join(this.worldsDir, `${hydrated.name}.json`);
       let existingRev = -1;
       if (fs.existsSync(diskPath)) {
         try {
@@ -754,43 +877,191 @@ export class AuthoritativeWorldStore {
       }
     }
 
-    // 6. Permanently purge any detected testing records from Cloud SQL and Firestore
+    // 6. Permanently purge any detected testing records from Supabase Postgres
     if (!IS_TEST_RUNTIME && (sqlPurgeUserIds.size > 0 || sqlPurgeWorldNames.size > 0)) {
       const uidsToPurge = Array.from(sqlPurgeUserIds);
       const worldsToPurge = Array.from(sqlPurgeWorldNames);
       const sqlPurged = await deleteTestingSnapshotsFromSql(uidsToPurge, worldsToPurge);
       if (sqlPurged.deletedUsers > 0 || sqlPurged.deletedWorlds > 0) {
         console.log(
-          `[Cleanup] Purged ${sqlPurged.deletedUsers} testing users and ${sqlPurged.deletedWorlds} temporary/test worlds from Cloud SQL.`
+          `[Cleanup] Purged ${sqlPurged.deletedUsers} testing users and ${sqlPurged.deletedWorlds} temporary/test worlds from Supabase Postgres.`
         );
       }
-      for (const uid of uidsToPurge) {
-        this.deleteTestingUserFirestoreDocs(uid);
-      }
-      for (const wName of worldsToPurge) {
-        try {
-          adminDb.collection('worlds').doc(wName).delete().catch(() => {});
-        } catch {}
-      }
-    }
-    if (!IS_TEST_RUNTIME && sqlCredsHadTesting) {
-      const persistentCreds = this.credentials.filter(
-        (c) => !isTestingAccountIdentity({ id: c.accountId, email: c.email, name: c.username, role: c.role })
-      );
-      await syncAppStateToSql('credentials', { items: persistentCreds });
-    }
-    if (!IS_TEST_RUNTIME && sqlSessionsHadTesting) {
-      const persistentSessions = Array.from(this.sessions.values())
-        .filter((s) => keptAccountIds.has(s.accountId) && !sqlPurgeUserIds.has(s.accountId))
-        .slice(-500);
-      await syncAppStateToSql('sessions', { items: persistentSessions });
     }
 
-    this.seedDefaultAccounts();
-    if (!IS_TEST_RUNTIME) {
+    if (this.shouldSeedDefaultAccounts) {
+      this.seedDefaultAccounts();
+    }
+    if (!IS_TEST_RUNTIME && this.shouldSeedDefaultAccounts) {
+      if (
+        appStates?.homeworld_v2_migration &&
+        Number((appStates.homeworld_v2_migration as { schemaVersion?: number }).schemaVersion) >=
+          HOMEWORLD_SCHEMA_VERSION &&
+        !fs.existsSync(this.homeworldV2MigrationFile)
+      ) {
+        try {
+          fs.writeFileSync(
+            this.homeworldV2MigrationFile,
+            JSON.stringify(appStates.homeworld_v2_migration, null, 2),
+            'utf8'
+          );
+        } catch {
+          // ignore
+        }
+      }
       this.purgeAllTestingAccountsAndWorlds();
     }
+
+    // 7. Fresh rebuild seeding into Supabase Postgres when database starts empty
+    if (!IS_TEST_RUNTIME && nonTestingSqlCredCount === 0) {
+      for (const cred of this.credentials) {
+        if (!isTestingAccountIdentity({ id: cred.accountId, email: cred.email, name: cred.username, role: cred.role })) {
+          await syncAccountToSql(cred);
+        }
+      }
+      for (const acc of this.listAllPlayerAccounts(false)) {
+        await syncPlayerSnapshotToSql({
+          uid: acc.id,
+          email: acc.email,
+          username: acc.name,
+          role: acc.role,
+          gems: acc.gems,
+          xp: acc.xp,
+          level: acc.level,
+          fishingScore: roundFishingScoreFp(acc.fishingScore ?? 0),
+          fishCaught: Math.max(0, Math.floor(Number(acc.stats?.fishCaught ?? 0))),
+          isTestingAccount: false,
+          profileData: acc as unknown as Record<string, unknown>,
+        });
+      }
+      for (const sess of this.sessions.values()) {
+        const acc = this.loadPlayerById(sess.accountId);
+        if (acc && !this.isTestingAccount(acc)) {
+          await syncSessionToSql(sess);
+        }
+      }
+    }
+
+    if (!IS_TEST_RUNTIME && worldStates.length === 0) {
+      for (const coreName of PROTECTED_CORE_WORLDS) {
+        const lw = this.getOrCreateWorld(coreName);
+        await syncWorldSnapshotToSql(lw.state);
+      }
+      await syncAppStateToSql('game_config', this.gameConfig as unknown as Record<string, unknown>);
+      await syncAppStateToSql('exchange', this.exchangeState as unknown as Record<string, unknown>);
+      if (announcementRows.length === 0) {
+        await syncAnnouncementsToSql(this.announcementService.getAllAnnouncements());
+      }
+    }
+
     return { usersHydrated, worldsHydrated };
+  }
+
+  /**
+   * Idempotent one-time Homeworld v2 Migration:
+   * Wipes ONLY legacy personal realms (isPersonalRealm === true && homeworldSchemaVersion < 2),
+   * never touching PROTECTED_CORE_WORLDS, standard non-personal worlds, mine shafts, or rifts.
+   * Clears affected owners' ownedWorldName while preserving inventory, currencies, mastery,
+   * achievements, friends, and hasClaimedStarterLootbox.
+   */
+  async runHomeworldV2Migration(options?: { forceInTest?: boolean }): Promise<{
+    skipped: boolean;
+    wipedWorlds: string[];
+    clearedOwners: number;
+  }> {
+    if ((IS_TEST_RUNTIME || !this.enableDatabaseSync) && !options?.forceInTest) {
+      this.homeworldV2MigrationReady = true;
+      return { skipped: true, wipedWorlds: [], clearedOwners: 0 };
+    }
+    if (fs.existsSync(this.homeworldV2MigrationFile)) {
+      try {
+        const marker = JSON.parse(fs.readFileSync(this.homeworldV2MigrationFile, 'utf8')) as {
+          schemaVersion?: number;
+        };
+        if ((marker.schemaVersion ?? 0) >= HOMEWORLD_SCHEMA_VERSION) {
+          this.homeworldV2MigrationReady = true;
+          return { skipped: true, wipedWorlds: [], clearedOwners: 0 };
+        }
+      } catch {
+        // proceed if marker corrupted
+      }
+    }
+
+    const legacyPersonalWorlds = new Set<string>();
+
+    // 1. Scan loaded in-memory worlds
+    for (const [wName, lw] of this.worlds.entries()) {
+      const clean = wName.trim().toUpperCase();
+      if (PROTECTED_CORE_WORLDS.has(clean)) continue;
+      if (lw.state.worldKind === 'mine_shaft' || lw.state.worldKind === 'rift') continue;
+      if (lw.state.isPersonalRealm === true && (lw.state.homeworldSchemaVersion ?? 1) < HOMEWORLD_SCHEMA_VERSION) {
+        legacyPersonalWorlds.add(clean);
+      }
+    }
+
+    // 2. Scan disk worlds directory
+    if (fs.existsSync(this.worldsDir)) {
+      for (const file of fs.readdirSync(this.worldsDir)) {
+        if (!file.endsWith('.json')) continue;
+        const clean = file.replace(/\.json$/, '').trim().toUpperCase();
+        if (PROTECTED_CORE_WORLDS.has(clean) || legacyPersonalWorlds.has(clean)) continue;
+        try {
+          const parsed = JSON.parse(fs.readFileSync(path.join(this.worldsDir, file), 'utf8')) as WorldState;
+          if (parsed.worldKind === 'mine_shaft' || parsed.worldKind === 'rift') continue;
+          if (parsed.isPersonalRealm === true && (parsed.homeworldSchemaVersion ?? 1) < HOMEWORLD_SCHEMA_VERSION) {
+            legacyPersonalWorlds.add(clean);
+          }
+        } catch {
+          // ignore corrupted file
+        }
+      }
+    }
+
+    // 3. Delete all targeted legacy personal realms across Memory, Disk, Cloud SQL, and Firestore
+    const wipedWorlds: string[] = [];
+    for (const wName of legacyPersonalWorlds) {
+      if (this.deleteWorldCompletely(wName)) {
+        wipedWorlds.push(wName);
+      }
+    }
+
+    // 4. Clear ownedWorldName for accounts pointing to wiped or missing legacy personal realms
+    //    while preserving hasClaimedStarterLootbox and all other account progress.
+    let clearedOwners = 0;
+    for (const acc of this.listAllPlayerAccounts()) {
+      if (!acc.ownedWorldName) continue;
+      const ownedClean = acc.ownedWorldName.trim().toUpperCase();
+      const stillExists =
+        this.worlds.has(ownedClean) || fs.existsSync(path.join(this.worldsDir, `${ownedClean}.json`));
+      if (legacyPersonalWorlds.has(ownedClean) || !stillExists) {
+        acc.ownedWorldName = undefined;
+        this.savePlayer(acc);
+        clearedOwners += 1;
+      }
+    }
+
+    const markerPayload = {
+      schemaVersion: HOMEWORLD_SCHEMA_VERSION,
+      completedAt: Date.now(),
+      wipedWorlds,
+      clearedOwners,
+    };
+    try {
+      fs.writeFileSync(this.homeworldV2MigrationFile, JSON.stringify(markerPayload, null, 2), 'utf8');
+    } catch {
+      // ignore
+    }
+    if (this.isSqlSyncEnabled()) {
+      await syncAppStateToSql('homeworld_v2_migration', markerPayload);
+    }
+
+    this.homeworldV2MigrationReady = true;
+    if (wipedWorlds.length > 0 || clearedOwners > 0) {
+      console.log(
+        `[Homeworld v2 Migration] Wiped ${wipedWorlds.length} legacy personal worlds and reset ${clearedOwners} owner bindings.`
+      );
+    }
+    return { skipped: false, wipedWorlds, clearedOwners };
   }
 
   private hashPassword(password: string, salt?: string): string {
@@ -809,35 +1080,77 @@ export class AuthoritativeWorldStore {
   }
 
   private loadCredentials() {
-    if (!fs.existsSync(ACCOUNTS_FILE)) {
+    if (!fs.existsSync(this.accountsFile)) {
       this.credentials = [];
       return;
     }
     try {
-      const parsed = JSON.parse(fs.readFileSync(ACCOUNTS_FILE, 'utf8'));
+      const parsed = JSON.parse(fs.readFileSync(this.accountsFile, 'utf8'));
       this.credentials = Array.isArray(parsed) ? (parsed as CredentialRecord[]) : [];
     } catch {
       this.credentials = [];
     }
   }
 
-  private saveCredentials() {
-    fs.writeFileSync(ACCOUNTS_FILE, JSON.stringify(this.credentials, null, 2), 'utf8');
-    if (isCloudSqlConfigured()) {
-      const persistentCreds = this.credentials.filter(
-        (c) => !isTestingAccountIdentity({ id: c.accountId, email: c.email, name: c.username, role: c.role })
-      );
-      void syncAppStateToSql('credentials', { items: persistentCreds });
+  private saveCredentials(targetCred?: CredentialRecord) {
+    fs.writeFileSync(this.accountsFile, JSON.stringify(this.credentials, null, 2), 'utf8');
+    if (this.isSqlSyncEnabled()) {
+      const list = targetCred
+        ? [targetCred]
+        : this.credentials.filter(
+            (c) =>
+              !isTestingAccountIdentity({
+                id: c.accountId,
+                email: c.email,
+                name: c.username,
+                role: c.role,
+              })
+          );
+      for (const cred of list) {
+        if (
+          !isTestingAccountIdentity({
+            id: cred.accountId,
+            email: cred.email,
+            name: cred.username,
+            role: cred.role,
+          })
+        ) {
+          void syncAccountToSql(cred);
+        }
+      }
     }
   }
 
+  private isSessionPersistent(accountId: string): boolean {
+    const acc = this.players.get(accountId) ?? this.loadPlayerById(accountId);
+    if (acc) return !this.isTestingAccount(acc);
+    const cred = this.credentials.find((c) => c.accountId === accountId);
+    if (cred) {
+      return !isTestingAccountIdentity({
+        id: cred.accountId,
+        email: cred.email,
+        name: cred.username,
+        role: cred.role,
+      });
+    }
+    return !TESTING_ACCOUNT_ID_PREFIX_RE.test(accountId);
+  }
+
   private loadSessions() {
-    if (!fs.existsSync(SESSIONS_FILE)) return;
+    if (!fs.existsSync(this.sessionsFile)) return;
+    const nowMs = Date.now();
     try {
-      const parsed = JSON.parse(fs.readFileSync(SESSIONS_FILE, 'utf8'));
+      const parsed = JSON.parse(fs.readFileSync(this.sessionsFile, 'utf8'));
       if (Array.isArray(parsed)) {
         for (const s of parsed as SessionRecord[]) {
-          if (s?.token && s?.accountId) this.sessions.set(s.token, s);
+          if (!s?.token || !s?.accountId) continue;
+          if (s.expiresAt && s.expiresAt <= nowMs) continue;
+          this.sessions.set(s.token, {
+            token: s.token,
+            accountId: s.accountId,
+            createdAt: s.createdAt || nowMs,
+            expiresAt: s.expiresAt ?? (s.createdAt || nowMs) + DEFAULT_SESSION_TTL_MS,
+          });
         }
       }
     } catch {
@@ -845,36 +1158,22 @@ export class AuthoritativeWorldStore {
     }
   }
 
-  private saveSessions() {
+  private saveSessions(createdSession?: SessionRecord) {
     const arr = Array.from(this.sessions.values()).slice(-500);
-    fs.writeFileSync(SESSIONS_FILE, JSON.stringify(arr), 'utf8');
-    if (isCloudSqlConfigured()) {
-      const persistentSessions = arr.filter((s) => {
-        const acc = this.players.get(s.accountId) ?? this.loadPlayerById(s.accountId);
-        if (acc) return !this.isTestingAccount(acc);
-        const cred = this.credentials.find((c) => c.accountId === s.accountId);
-        if (cred) {
-          return !isTestingAccountIdentity({
-            id: cred.accountId,
-            email: cred.email,
-            name: cred.username,
-            role: cred.role,
-          });
-        }
-        return !TESTING_ACCOUNT_ID_PREFIX_RE.test(s.accountId);
-      });
-      void syncAppStateToSql('sessions', { items: persistentSessions });
+    fs.writeFileSync(this.sessionsFile, JSON.stringify(arr), 'utf8');
+    if (createdSession && this.isSqlSyncEnabled() && this.isSessionPersistent(createdSession.accountId)) {
+      void syncSessionToSql(createdSession);
     }
   }
 
   private loadGameConfig() {
-    if (!fs.existsSync(CONFIG_FILE)) {
+    if (!fs.existsSync(this.configFile)) {
       this.gameConfig = cloneGameConfig(DEFAULT_GAME_CONFIG);
       this.gameConfig.mechanics.viewScale = DEFAULT_VIEW_SCALE;
       return;
     }
     try {
-      const raw = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8')) as Partial<GameConfig>;
+      const raw = JSON.parse(fs.readFileSync(this.configFile, 'utf8')) as Partial<GameConfig>;
       this.gameConfig = sanitizeGameConfig(raw);
     } catch {
       this.gameConfig = cloneGameConfig(DEFAULT_GAME_CONFIG);
@@ -882,8 +1181,8 @@ export class AuthoritativeWorldStore {
   }
 
   private saveGameConfig() {
-    fs.writeFileSync(CONFIG_FILE, JSON.stringify(this.gameConfig, null, 2), 'utf8');
-    if (isCloudSqlConfigured()) {
+    fs.writeFileSync(this.configFile, JSON.stringify(this.gameConfig, null, 2), 'utf8');
+    if (this.isSqlSyncEnabled()) {
       void syncAppStateToSql('game_config', this.gameConfig as unknown as Record<string, unknown>);
     }
   }
@@ -944,12 +1243,12 @@ export class AuthoritativeWorldStore {
   /**
    * Ensures every existing credential and persisted player profile whose username or email
    * is in the privileged Administrator list (e.g. GameDev, GOD) has role = 'admin' synced
-   * across local disk, Cloud SQL, and Firestore without altering passwords or player data.
+   * across local disk and Supabase Postgres without altering passwords or player data.
    */
   private enforcePrivilegedAdminRoles() {
     let credsChanged = false;
     for (const cred of this.credentials) {
-      const targetRole = resolvePrivilegedRole(cred.role, {
+      const targetRole = this.resolveRoleForStore(cred.role, {
         email: cred.email,
         username: cred.username,
       });
@@ -972,14 +1271,14 @@ export class AuthoritativeWorldStore {
     // Also upgrade any persisted player JSON whose username is in the privileged admin set
     // (covers accounts hydrated before credentials or created via legacy/OAuth paths).
     try {
-      const files = fs.readdirSync(PLAYERS_DIR);
+      const files = fs.readdirSync(this.playersDir);
       for (const file of files) {
         if (!file.endsWith('.json')) continue;
-        const filePath = path.join(PLAYERS_DIR, file);
+        const filePath = path.join(this.playersDir, file);
         try {
           const raw = JSON.parse(fs.readFileSync(filePath, 'utf8')) as PlayerAccount;
           if (!raw?.id) continue;
-          const targetRole = resolvePrivilegedRole(raw.role, {
+          const targetRole = this.resolveRoleForStore(raw.role, {
             email: raw.email,
             username: raw.name,
           });
@@ -1009,9 +1308,9 @@ export class AuthoritativeWorldStore {
   }
 
   private loadExchange() {
-    if (!fs.existsSync(EXCHANGE_FILE)) return;
+    if (!fs.existsSync(this.exchangeFile)) return;
     try {
-      const raw = JSON.parse(fs.readFileSync(EXCHANGE_FILE, 'utf8')) as Partial<ExchangeSnapshot>;
+      const raw = JSON.parse(fs.readFileSync(this.exchangeFile, 'utf8')) as Partial<ExchangeSnapshot>;
       this.exchangeState = {
         listings: Array.isArray(raw.listings) ? raw.listings : [],
         priceStats: raw.priceStats && typeof raw.priceStats === 'object' ? raw.priceStats : {},
@@ -1024,8 +1323,8 @@ export class AuthoritativeWorldStore {
   }
 
   private saveExchange() {
-    fs.writeFileSync(EXCHANGE_FILE, JSON.stringify(this.exchangeState, null, 2), 'utf8');
-    if (isCloudSqlConfigured()) {
+    fs.writeFileSync(this.exchangeFile, JSON.stringify(this.exchangeState, null, 2), 'utf8');
+    if (this.isSqlSyncEnabled()) {
       void syncAppStateToSql('exchange', this.exchangeState as unknown as Record<string, unknown>);
     }
   }
@@ -1060,7 +1359,7 @@ export class AuthoritativeWorldStore {
 
   private hydrateAccountDefaults(acc: PlayerAccount): PlayerAccount {
     acc.email = acc.email ?? '';
-    acc.role = resolvePrivilegedRole(acc.role, { email: acc.email, username: acc.name });
+    acc.role = this.resolveRoleForStore(acc.role, { email: acc.email, username: acc.name });
     acc.equipped = acc.equipped ?? {};
     acc.stats = { ...DEFAULT_STATS, ...(acc.stats ?? {}) };
     acc.claimedAchievements = acc.claimedAchievements ?? [];
@@ -1221,7 +1520,7 @@ export class AuthoritativeWorldStore {
   private loadPlayerById(id: string): PlayerAccount | null {
     const cached = this.players.get(id);
     if (cached) return this.hydrateAccountDefaults(cached);
-    const filePath = path.join(PLAYERS_DIR, `${this.safeFileId(id)}.json`);
+    const filePath = path.join(this.playersDir, `${this.safeFileId(id)}.json`);
     if (!fs.existsSync(filePath)) return null;
     try {
       const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as PlayerAccount;
@@ -1234,18 +1533,17 @@ export class AuthoritativeWorldStore {
   }
 
   registerAccount(input: {
-    email: string;
+    email?: string;
     username: string;
     password: string;
     isTestingAccount?: boolean;
+    allowOptionalEmail?: boolean;
+    role?: UserRole;
   }): { ok: true; token: string; account: PlayerAccount } | { ok: false; message: string } {
-    const email = (input.email ?? '').trim().toLowerCase();
+    const rawEmail = (input.email ?? '').trim().toLowerCase();
     const username = (input.username ?? '').trim();
     const password = input.password ?? '';
 
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-      return { ok: false, message: 'Enter a valid email address.' };
-    }
     if (!/^[a-zA-Z0-9_-]{2,16}$/.test(username)) {
       return { ok: false, message: 'Username must be 2–16 letters, numbers, _ or -.' };
     }
@@ -1254,6 +1552,16 @@ export class AuthoritativeWorldStore {
     }
 
     const usernameLower = username.toLowerCase();
+    const allowOptionalEmail = Boolean(input.allowOptionalEmail) || this.serverId !== 'official';
+    const email =
+      !rawEmail && allowOptionalEmail
+        ? `${usernameLower}@${this.safeFileId(this.serverId).toLowerCase()}.pixabyte.local`
+        : rawEmail;
+
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return { ok: false, message: 'Enter a valid email address.' };
+    }
+
     if (this.credentials.some((c) => c.email === email)) {
       return { ok: false, message: 'An account with this email already exists.' };
     }
@@ -1262,7 +1570,8 @@ export class AuthoritativeWorldStore {
     }
 
     const accountId = `acc_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
-    const role: UserRole = resolvePrivilegedRole('player', { email, username });
+    const requestedRole: UserRole = input.role === 'admin' ? 'admin' : 'player';
+    const role: UserRole = this.resolveRoleForStore(requestedRole, { email, username });
     const cred: CredentialRecord = {
       accountId,
       email,
@@ -1273,7 +1582,7 @@ export class AuthoritativeWorldStore {
       createdAt: Date.now(),
     };
     this.credentials.push(cred);
-    this.saveCredentials();
+    this.saveCredentials(cred);
 
     const account = this.createEmptyPlayerAccount(accountId, username, email, role);
     account.isTestingAccount =
@@ -1282,9 +1591,16 @@ export class AuthoritativeWorldStore {
     this.players.set(accountId, account);
     this.savePlayer(account);
 
+    const nowMs = Date.now();
     const token = crypto.randomBytes(24).toString('hex');
-    this.sessions.set(token, { token, accountId, createdAt: Date.now() });
-    this.saveSessions();
+    const session: SessionRecord = {
+      token,
+      accountId,
+      createdAt: nowMs,
+      expiresAt: nowMs + DEFAULT_SESSION_TTL_MS,
+    };
+    this.sessions.set(token, session);
+    this.saveSessions(session);
 
     return { ok: true, token, account };
   }
@@ -1306,7 +1622,7 @@ export class AuthoritativeWorldStore {
       return { ok: false, message: 'Invalid email/username or password.' };
     }
 
-    const effectiveRole = resolvePrivilegedRole(cred.role, {
+    const effectiveRole = this.resolveRoleForStore(cred.role, {
       email: cred.email,
       username: cred.username,
     });
@@ -1330,14 +1646,21 @@ export class AuthoritativeWorldStore {
       }
     }
 
+    const nowMs = Date.now();
     const token = crypto.randomBytes(24).toString('hex');
-    this.sessions.set(token, { token, accountId: account.id, createdAt: Date.now() });
-    this.saveSessions();
+    const session: SessionRecord = {
+      token,
+      accountId: account.id,
+      createdAt: nowMs,
+      expiresAt: nowMs + DEFAULT_SESSION_TTL_MS,
+    };
+    this.sessions.set(token, session);
+    this.saveSessions(session);
 
     return { ok: true, token, account };
   }
 
-  loginOrCreateFirebaseAccount(input: {
+  loginOrCreateSupabaseAccount(input: {
     uid: string;
     email: string;
     displayName?: string;
@@ -1345,14 +1668,17 @@ export class AuthoritativeWorldStore {
   }): { ok: true; token: string; account: PlayerAccount } | { ok: false; message: string } {
     const uid = (input.uid ?? '').trim();
     if (!uid) {
-      return { ok: false, message: 'Missing Firebase user ID.' };
+      return { ok: false, message: 'Missing Supabase user ID.' };
     }
 
     const email = (input.email ?? '').trim().toLowerCase();
-    const fbAccountId = `fb_${this.safeFileId(uid)}`;
+    const sbAccountId = `sb_${this.safeFileId(uid)}`;
 
     let cred = this.credentials.find(
-      (c) => (email && c.email === email) || c.accountId === fbAccountId
+      (c) =>
+        c.supabaseAuthUid === uid ||
+        c.accountId === sbAccountId ||
+        (email && input.emailVerified !== false && c.email === email)
     );
 
     if (!cred) {
@@ -1367,25 +1693,34 @@ export class AuthoritativeWorldStore {
         candidate = `${baseName.slice(0, Math.max(2, 16 - suffixStr.length))}${suffixStr}`;
       }
 
-      const role: UserRole = resolvePrivilegedRole('player', { email, username: candidate });
+      const effectiveEmail = email || `${sbAccountId}@supabase.pixabyte.local`;
+      const role: UserRole = this.resolveRoleForStore('player', {
+        email: effectiveEmail,
+        username: candidate,
+      });
       cred = {
-        accountId: fbAccountId,
-        email,
+        accountId: sbAccountId,
+        email: effectiveEmail,
         username: candidate,
         usernameLower: candidate.toLowerCase(),
         passwordHash: this.hashPassword(crypto.randomBytes(24).toString('hex')),
         role,
+        supabaseAuthUid: uid,
         createdAt: Date.now(),
       };
       this.credentials.push(cred);
-      this.saveCredentials();
+      this.saveCredentials(cred);
     } else {
       let credChanged = false;
-      if (email && cred.email !== email) {
+      if (cred.supabaseAuthUid !== uid) {
+        cred.supabaseAuthUid = uid;
+        credChanged = true;
+      }
+      if (email && !cred.email) {
         cred.email = email;
         credChanged = true;
       }
-      const nextRole = resolvePrivilegedRole(cred.role, {
+      const nextRole = this.resolveRoleForStore(cred.role, {
         email: cred.email,
         username: cred.username,
       });
@@ -1394,7 +1729,7 @@ export class AuthoritativeWorldStore {
         credChanged = true;
       }
       if (credChanged) {
-        this.saveCredentials();
+        this.saveCredentials(cred);
       }
     }
 
@@ -1410,9 +1745,16 @@ export class AuthoritativeWorldStore {
       this.savePlayer(account);
     }
 
+    const nowMs = Date.now();
     const token = crypto.randomBytes(24).toString('hex');
-    this.sessions.set(token, { token, accountId: account.id, createdAt: Date.now() });
-    this.saveSessions();
+    const session: SessionRecord = {
+      token,
+      accountId: account.id,
+      createdAt: nowMs,
+      expiresAt: nowMs + DEFAULT_SESSION_TTL_MS,
+    };
+    this.sessions.set(token, session);
+    this.saveSessions(session);
 
     return { ok: true, token, account };
   }
@@ -1421,17 +1763,21 @@ export class AuthoritativeWorldStore {
     if (!token) return null;
     const sess = this.sessions.get(token);
     if (!sess) return null;
+    if (sess.expiresAt && sess.expiresAt <= Date.now()) {
+      this.logoutToken(token);
+      return null;
+    }
     const cred = this.credentials.find((c) => c.accountId === sess.accountId);
     const acc = this.loadPlayerById(sess.accountId);
     if (!acc) return null;
-    const resolvedRole = resolvePrivilegedRole(cred?.role ?? acc.role, {
+    const resolvedRole = this.resolveRoleForStore(cred?.role ?? acc.role, {
       email: cred?.email ?? acc.email,
       username: cred?.username ?? acc.name,
     });
     if (cred) {
       if (cred.role !== resolvedRole) {
         cred.role = resolvedRole;
-        this.saveCredentials();
+        this.saveCredentials(cred);
       }
       acc.email = cred.email;
     }
@@ -1444,9 +1790,86 @@ export class AuthoritativeWorldStore {
 
   logoutToken(token: string | undefined) {
     if (!token) return;
-    if (this.sessions.delete(token)) {
+    const existed = this.sessions.delete(token);
+    if (existed) {
       this.saveSessions();
     }
+    if (this.isSqlSyncEnabled()) {
+      void revokeSessionInSql(token);
+    }
+  }
+
+  invalidateSessionsForAccount(accountId: string): number {
+    let removed = 0;
+    for (const [tok, sess] of Array.from(this.sessions.entries())) {
+      if (sess.accountId === accountId) {
+        this.sessions.delete(tok);
+        removed += 1;
+      }
+    }
+    if (removed > 0) {
+      this.saveSessions();
+    }
+    if (this.isSqlSyncEnabled()) {
+      void revokeAccountSessionsInSql(accountId);
+    }
+    return removed;
+  }
+
+  setAccountRoleDirect(accountId: string, role: UserRole): PlayerAccount | null {
+    const cleanRole: UserRole = role === 'admin' ? 'admin' : 'player';
+    const account = this.loadPlayerById(accountId);
+    const cred = this.credentials.find((c) => c.accountId === accountId);
+    if (cred && cred.role !== cleanRole) {
+      cred.role = cleanRole;
+      this.saveCredentials();
+    }
+    if (!account) return null;
+    if (account.role !== cleanRole) {
+      account.role = cleanRole;
+      this.savePlayer(account);
+    }
+    for (const lw of this.worlds.values()) {
+      const rp = lw.players.get(account.id);
+      if (rp) {
+        rp.role = cleanRole;
+      }
+    }
+    return account;
+  }
+
+  getCredentialRecords(): ReadonlyArray<CredentialRecord> {
+    return this.credentials;
+  }
+
+  getStoreStatsSummary(): {
+    totalRegisteredAccounts: number;
+    totalSavedWorlds: number;
+    loadedWorlds: number;
+  } {
+    let totalSavedWorlds = this.worlds.size;
+    try {
+      if (fs.existsSync(this.worldsDir)) {
+        const diskWorldNames = new Set(
+          fs
+            .readdirSync(this.worldsDir)
+            .filter((f) => f.endsWith('.json'))
+            .map((f) => f.replace(/\.json$/, '').toUpperCase())
+            .filter((n) => !isEphemeralTestWorldName(n))
+        );
+        for (const k of this.worlds.keys()) {
+          if (!isEphemeralTestWorldName(k)) diskWorldNames.add(k.toUpperCase());
+        }
+        totalSavedWorlds = diskWorldNames.size;
+      }
+    } catch {
+      // ignore disk failure
+    }
+    return {
+      totalRegisteredAccounts: this.listAllPlayerAccounts(true).length,
+      totalSavedWorlds,
+      loadedWorlds: this.worlds.size,
+    };
   }
 
   pruneAndGetBuffs(account: PlayerAccount): ActiveBuff[] {
@@ -1559,17 +1982,6 @@ export class AuthoritativeWorldStore {
     return false;
   }
 
-  private deleteTestingUserFirestoreDocs(uid: string) {
-    const cleanId = String(uid ?? '').trim();
-    if (!cleanId) return;
-    try {
-      adminDb.collection('fishing_leaderboard').doc(cleanId).delete().catch(() => {});
-      adminDb.collection('users').doc(cleanId).collection('public').doc('profile').delete().catch(() => {});
-      adminDb.collection('users').doc(cleanId).collection('private').doc('account').delete().catch(() => {});
-      adminDb.collection('users').doc(cleanId).delete().catch(() => {});
-    } catch {}
-  }
-
   deleteWorldCompletely(rawWorldName: string): boolean {
     const clean = String(rawWorldName ?? '').trim().toUpperCase();
     if (!clean || PROTECTED_CORE_WORLDS.has(clean)) return false;
@@ -1589,7 +2001,7 @@ export class AuthoritativeWorldStore {
       }
     }
 
-    const removedFile = this.safeUnlinkInside(WORLDS_DIR, `${clean}.json`);
+    const removedFile = this.safeUnlinkInside(this.worldsDir, `${clean}.json`);
 
     if (ownerId) {
       const owner = this.players.get(ownerId);
@@ -1598,15 +2010,12 @@ export class AuthoritativeWorldStore {
       }
     }
 
-    if (!IS_TEST_RUNTIME && isCloudSqlConfigured()) {
+    if (!IS_TEST_RUNTIME && this.isSqlSyncEnabled()) {
       void deleteWorldSnapshotFromSql(clean);
     }
 
     if (live || removedFile) {
       this.worldsSummaryCache.invalidate();
-      try {
-        adminDb.collection('worlds').doc(clean).delete().catch(() => {});
-      } catch {}
       return true;
     }
     return false;
@@ -1649,13 +2058,13 @@ export class AuthoritativeWorldStore {
 
     // Scan disk worlds for any world locked/owned by this testing account
     try {
-      if (fs.existsSync(WORLDS_DIR)) {
-        for (const f of fs.readdirSync(WORLDS_DIR)) {
+      if (fs.existsSync(this.worldsDir)) {
+        for (const f of fs.readdirSync(this.worldsDir)) {
           if (!f.endsWith('.json')) continue;
           const wName = f.replace(/\.json$/, '').toUpperCase();
           if (PROTECTED_CORE_WORLDS.has(wName) || worldsToDelete.has(wName)) continue;
           try {
-            const raw = JSON.parse(fs.readFileSync(path.join(WORLDS_DIR, f), 'utf8')) as WorldState;
+            const raw = JSON.parse(fs.readFileSync(path.join(this.worldsDir, f), 'utf8')) as WorldState;
             if (raw?.worldLock?.ownerId === cleanId || raw?.riftOwnerId === cleanId) {
               worldsToDelete.add(wName);
             }
@@ -1696,13 +2105,12 @@ export class AuthoritativeWorldStore {
 
     // Remove player memory & file
     const existedInMem = this.players.delete(cleanId);
-    const removedPlayerFile = this.safeUnlinkInside(PLAYERS_DIR, `${this.safeFileId(cleanId)}.json`);
+    const removedPlayerFile = this.safeUnlinkInside(this.playersDir, `${this.safeFileId(cleanId)}.json`);
 
-    // Best-effort Cloud SQL & Firestore cleanup
-    if (!IS_TEST_RUNTIME && isCloudSqlConfigured()) {
+    // Best-effort Supabase Postgres cleanup
+    if (!IS_TEST_RUNTIME && this.isSqlSyncEnabled()) {
       void deletePlayerSnapshotFromSql(cleanId);
     }
-    this.deleteTestingUserFirestoreDocs(cleanId);
 
     this.worldsSummaryCache.invalidate();
     return {
@@ -1732,11 +2140,11 @@ export class AuthoritativeWorldStore {
     // 2. Inspect in-memory players and disk player files
     const playerFileMap = new Map<string, string>();
     try {
-      if (fs.existsSync(PLAYERS_DIR)) {
-        for (const f of fs.readdirSync(PLAYERS_DIR)) {
+      if (fs.existsSync(this.playersDir)) {
+        for (const f of fs.readdirSync(this.playersDir)) {
           if (!f.endsWith('.json')) continue;
           try {
-            const raw = JSON.parse(fs.readFileSync(path.join(PLAYERS_DIR, f), 'utf8')) as PlayerAccount;
+            const raw = JSON.parse(fs.readFileSync(path.join(this.playersDir, f), 'utf8')) as PlayerAccount;
             const id = String(raw?.id ?? f.replace(/\.json$/, ''));
             playerFileMap.set(id, f);
             if (isTestingAccountIdentity(raw ?? { id })) {
@@ -1782,11 +2190,10 @@ export class AuthoritativeWorldStore {
     for (const id of purgedAccountIds) {
       const removedMem = this.players.delete(id);
       const fileName = playerFileMap.get(id) ?? `${this.safeFileId(id)}.json`;
-      const removedDisk = this.safeUnlinkInside(PLAYERS_DIR, fileName);
+      const removedDisk = this.safeUnlinkInside(this.playersDir, fileName);
       if (removedMem || removedDisk) {
         deletedAccounts += 1;
       }
-      this.deleteTestingUserFirestoreDocs(id);
     }
 
     // 4. Delete temporary/ephemeral worlds and any world owned by a purged or synthetic testing account
@@ -1808,8 +2215,8 @@ export class AuthoritativeWorldStore {
     }
 
     try {
-      if (fs.existsSync(WORLDS_DIR)) {
-        for (const f of fs.readdirSync(WORLDS_DIR)) {
+      if (fs.existsSync(this.worldsDir)) {
+        for (const f of fs.readdirSync(this.worldsDir)) {
           if (!f.endsWith('.json')) continue;
           const clean = f.replace(/\.json$/, '').toUpperCase();
           if (PROTECTED_CORE_WORLDS.has(clean) || worldsToDelete.has(clean)) continue;
@@ -1818,7 +2225,7 @@ export class AuthoritativeWorldStore {
             continue;
           }
           try {
-            const raw = JSON.parse(fs.readFileSync(path.join(WORLDS_DIR, f), 'utf8')) as WorldState;
+            const raw = JSON.parse(fs.readFileSync(path.join(this.worldsDir, f), 'utf8')) as WorldState;
             const ownerId = raw?.worldLock?.ownerId ?? '';
             const ownerName = raw?.worldLock?.ownerName ?? '';
             if (ownerId && keptAccountIds.has(ownerId)) continue;
@@ -1845,7 +2252,7 @@ export class AuthoritativeWorldStore {
       }
     }
 
-    if (!IS_TEST_RUNTIME && isCloudSqlConfigured() && (purgedAccountIds.size > 0 || worldsToDelete.size > 0)) {
+    if (!IS_TEST_RUNTIME && this.isSqlSyncEnabled() && (purgedAccountIds.size > 0 || worldsToDelete.size > 0)) {
       void deleteTestingSnapshotsFromSql(Array.from(purgedAccountIds), Array.from(worldsToDelete));
     }
 
@@ -1866,12 +2273,12 @@ export class AuthoritativeWorldStore {
       byId.set(acc.id, acc);
     }
     try {
-      if (fs.existsSync(PLAYERS_DIR)) {
-        const files = fs.readdirSync(PLAYERS_DIR);
+      if (fs.existsSync(this.playersDir)) {
+        const files = fs.readdirSync(this.playersDir);
         for (const f of files) {
           if (!f.endsWith('.json')) continue;
           try {
-            const raw = JSON.parse(fs.readFileSync(path.join(PLAYERS_DIR, f), 'utf8')) as PlayerAccount;
+            const raw = JSON.parse(fs.readFileSync(path.join(this.playersDir, f), 'utf8')) as PlayerAccount;
             if (raw && raw.id && !byId.has(raw.id)) {
               byId.set(raw.id, this.hydrateAccountDefaults(raw));
             }
@@ -1938,12 +2345,12 @@ export class AuthoritativeWorldStore {
       }
     }
     try {
-      if (fs.existsSync(PLAYERS_DIR)) {
-        const files = fs.readdirSync(PLAYERS_DIR);
+      if (fs.existsSync(this.playersDir)) {
+        const files = fs.readdirSync(this.playersDir);
         for (const f of files) {
           if (!f.endsWith('.json')) continue;
           try {
-            const raw = JSON.parse(fs.readFileSync(path.join(PLAYERS_DIR, f), 'utf8')) as PlayerAccount;
+            const raw = JSON.parse(fs.readFileSync(path.join(this.playersDir, f), 'utf8')) as PlayerAccount;
             if (raw && raw.id && !byId.has(raw.id)) {
               const hydrated = this.hydrateAccountDefaults(raw);
               this.players.set(hydrated.id, hydrated);
@@ -2215,10 +2622,10 @@ export class AuthoritativeWorldStore {
         return acc;
       }
     }
-    const files = fs.readdirSync(PLAYERS_DIR).filter((f) => f.endsWith('.json'));
+    const files = fs.readdirSync(this.playersDir).filter((f) => f.endsWith('.json'));
     for (const f of files) {
       try {
-        const parsed = JSON.parse(fs.readFileSync(path.join(PLAYERS_DIR, f), 'utf8')) as PlayerAccount;
+        const parsed = JSON.parse(fs.readFileSync(path.join(this.playersDir, f), 'utf8')) as PlayerAccount;
         if (parsed.id.toLowerCase() === q || parsed.name.toLowerCase() === q) {
           this.hydrateAccountDefaults(parsed);
           this.players.set(parsed.id, parsed);
@@ -2256,10 +2663,12 @@ export class AuthoritativeWorldStore {
     if (account.processedTxIds.length > 200) {
       account.processedTxIds = account.processedTxIds.slice(-200);
     }
-    const filePath = path.join(PLAYERS_DIR, `${this.safeFileId(account.id)}.json`);
+    const filePath = path.join(this.playersDir, `${this.safeFileId(account.id)}.json`);
     fs.writeFileSync(filePath, JSON.stringify(account), 'utf8');
     const isTesting = this.isTestingAccount(account);
-    if (!isTesting && isCloudSqlConfigured()) {
+    if (!isTesting && this.isSqlSyncEnabled()) {
+      const fishCaught = Math.max(0, Math.floor(Number(account.stats?.fishCaught ?? 0)));
+      const fishingScore = roundFishingScoreFp(account.fishingScore ?? 0);
       void syncPlayerSnapshotToSql({
         uid: account.id,
         email: account.email,
@@ -2268,32 +2677,11 @@ export class AuthoritativeWorldStore {
         gems: account.gems,
         xp: account.xp,
         level: account.level,
+        fishingScore,
+        fishCaught,
+        isTestingAccount: false,
         profileData: account as unknown as Record<string, unknown>,
       });
-    }
-    if (!isTesting) {
-      try {
-        adminDb.collection('users').doc(account.id).set(account, { merge: true }).catch(() => {});
-        const fishCaught = Math.max(0, Math.floor(Number(account.stats?.fishCaught ?? 0)));
-        const fishingScore = roundFishingScoreFp(account.fishingScore ?? 0);
-        if (fishCaught > 0 || fishingScore > 0) {
-          adminDb
-            .collection('fishing_leaderboard')
-            .doc(account.id)
-            .set(
-              {
-                uid: account.id,
-                playerName: (account.name || 'Explorer').slice(0, 32),
-                fishingScore,
-                fishCaught,
-                publicVisible: true,
-                updatedAt: new Date(),
-              },
-              { merge: true }
-            )
-            .catch(() => {});
-        }
-      } catch {}
     }
   }
 
@@ -2431,13 +2819,36 @@ export class AuthoritativeWorldStore {
       }
     }
 
+    // Normalize Homeworld v2 progression metadata & Water Reservoir offline catch-up
+    if (isHomeworldV2(state)) {
+      const sizeTier = Math.max(1, Math.min(25, Math.floor(Number(state.sizeTier ?? 1))));
+      const tierSpec = getWorldSizeTierSpec(sizeTier);
+      state.homeworldSchemaVersion = HOMEWORLD_SCHEMA_VERSION;
+      state.sizeTier = tierSpec.tier;
+      state.buildWidth = state.buildWidth ?? tierSpec.buildWidth;
+      state.buildHeight = state.buildHeight ?? tierSpec.buildHeight;
+      state.fertilityLevel = Math.max(1, Math.min(25, Math.floor(Number(state.fertilityLevel ?? 1))));
+      state.powerCapacityLevel = Math.max(1, Math.min(25, Math.floor(Number(state.powerCapacityLevel ?? 1))));
+      state.reservoir = syncReservoirState(state.reservoir ?? createDefaultReservoirState(Date.now()), Date.now());
+    }
+
+    // Normalize Matteragen Engines & ATM Machines to strict single-cycle v2 schema
+    for (const [mKey, eng] of Object.entries(state.matteragenEngines)) {
+      state.matteragenEngines[mKey] = normalizeMatteragenRecord(eng);
+    }
+    for (const [aKey, atm] of Object.entries(state.atmMachines)) {
+      state.atmMachines[aKey] = normalizeAtmRecord(atm);
+    }
+
     if (state.worldLock) {
       const oldIndex = tileIndexIn(state, state.worldLock.x, state.worldLock.y);
       if (state.fg[oldIndex] !== ITEM_IDS.WORLD_CORE) state.fg[oldIndex] = ITEM_IDS.AIR;
-      const coreX = state.spawnX;
-      const coreY = state.isPersonalRealm
-        ? Math.max(1, state.spawnY - 3)
-        : Math.min(state.height - 7, state.spawnY + 1);
+      const coreX = isHomeworldV2(state) ? HOMEWORLD_CORE_X : state.spawnX;
+      const coreY = isHomeworldV2(state)
+        ? HOMEWORLD_CORE_Y
+        : state.isPersonalRealm
+          ? Math.max(1, state.spawnY - 3)
+          : Math.min(state.height - 7, state.spawnY + 1);
       const coreIndex = tileIndexIn(state, coreX, coreY);
       state.fg[coreIndex] = ITEM_IDS.WORLD_CORE;
       state.worldLock.x = coreX;
@@ -2502,7 +2913,7 @@ export class AuthoritativeWorldStore {
     const cached = this.worlds.get(name);
     if (cached) return cached;
 
-    const filePath = path.join(WORLDS_DIR, `${name}.json`);
+    const filePath = path.join(this.worldsDir, `${name}.json`);
     let state: WorldState;
     if (fs.existsSync(filePath)) {
       try {
@@ -2534,7 +2945,7 @@ export class AuthoritativeWorldStore {
         {
           id: `sys_${Date.now()}`,
           senderId: 'system',
-          senderName: 'Blockgrove',
+          senderName: 'PixaByte Realms',
           text: `Welcome to ${state.name}. ${state.worldLock ? `Locked by ${state.worldLock.ownerName}.` : 'This world is unlocked.'}`,
           timestamp: Date.now(),
           system: true,
@@ -2553,11 +2964,11 @@ export class AuthoritativeWorldStore {
         return live.state.name;
       }
     }
-    if (fs.existsSync(WORLDS_DIR)) {
-      const files = fs.readdirSync(WORLDS_DIR).filter((f) => f.endsWith('.json'));
+    if (fs.existsSync(this.worldsDir)) {
+      const files = fs.readdirSync(this.worldsDir).filter((f) => f.endsWith('.json'));
       for (const file of files) {
         try {
-          const raw = fs.readFileSync(path.join(WORLDS_DIR, file), 'utf8');
+          const raw = fs.readFileSync(path.join(this.worldsDir, file), 'utf8');
           const data = JSON.parse(raw);
           if (data?.worldLock?.ownerId === userId && data?.isPersonalRealm) {
             return data.name || file.replace(/\.json$/, '');
@@ -2575,11 +2986,17 @@ export class AuthoritativeWorldStore {
     rawName: string,
     terraBlast = false
   ): { ok: true; worldName: string; notice: string } | { ok: false; message: string } {
+    if (!IS_TEST_RUNTIME && !this.homeworldV2MigrationReady) {
+      return {
+        ok: false,
+        message: 'Homeworld Sanctuary migration is finalizing — please retry in a moment.',
+      };
+    }
     const existingRealm = this.getUserPersonalWorld(account.id);
     if (existingRealm) {
       return {
         ok: false,
-        message: `You already own the personal sanctuary "${existingRealm}". Personal world generation is limited to 1 per user.`,
+        message: `You already own the Homeworld Sanctuary "${existingRealm}". Personal world generation is limited to 1 per user.`,
       };
     }
 
@@ -2590,7 +3007,7 @@ export class AuthoritativeWorldStore {
     if (isSystemWorld(name) || reserved.has(name)) {
       return { ok: false, message: 'That name is reserved for a system world.' };
     }
-    const filePath = path.join(WORLDS_DIR, `${name}.json`);
+    const filePath = path.join(this.worldsDir, `${name}.json`);
     if (this.worlds.has(name) || fs.existsSync(filePath)) {
       return { ok: false, message: 'That realm name is already taken. Choose another name.' };
     }
@@ -2604,11 +3021,12 @@ export class AuthoritativeWorldStore {
       includeStarterLootbox,
     });
     state.isPersonalRealm = true;
+    state.homeworldSchemaVersion = HOMEWORLD_SCHEMA_VERSION;
     if (this.isTestingAccount(account) || isEphemeralTestWorldName(name)) {
       state.isTemporary = true;
     }
-    const coreX = state.spawnX; // 25
-    const coreY = Math.max(1, state.spawnY - 3); // 16 (groundY - 4)
+    const coreX = HOMEWORLD_CORE_X; // 3 (beside Entrance Portal at 2, 9)
+    const coreY = HOMEWORLD_CORE_Y; // 9 (ground-level Sanctuary Plaza)
     const coreIndex = tileIndexIn(state, coreX, coreY);
     state.fg[coreIndex] = ITEM_IDS.WORLD_CORE;
     state.worldLock = {
@@ -2636,7 +3054,7 @@ export class AuthoritativeWorldStore {
         id: `sys_${Date.now()}`,
         senderId: 'system',
         senderName: 'Alterbit Realms',
-        text: `Welcome to ${name}. This 50×40 realm belongs to ${account.name}. Break the Starter Supply Lootbox beside the portal to claim your Farming Hoe, Dirt & Radish Seeds!`,
+        text: `Welcome to ${name}, ${account.name}'s Homeworld Sanctuary! Tap the Homeworld Core Console beside the portal to expand your 21×20 building area, Ground Fertility, Water Reservoir & Production Power.${includeStarterLootbox ? ' Break the Starter Supply Lootbox on your plaza for starting supplies!' : ''}`,
         timestamp: Date.now(),
         system: true,
       }],
@@ -2651,8 +3069,8 @@ export class AuthoritativeWorldStore {
       ok: true,
       worldName: name,
       notice: terraBlast
-        ? `Terra Blasted 50×40 realm ${name} created. World Blast consumed.`
-        : `50×40 Realm ${name} created! Break the Starter Supply Lootbox beside your Entrance Portal.`,
+        ? `Terra Blasted Homeworld Sanctuary ${name} created. World Blast consumed.`
+        : `Homeworld Sanctuary ${name} created! Break the Starter Supply Lootbox on your Sanctuary Plaza.`,
     };
   }
 
@@ -2683,7 +3101,7 @@ export class AuthoritativeWorldStore {
       return;
     }
     this.worldSaveScheduler.cancel(live.state.name);
-    const filePath = path.join(WORLDS_DIR, `${live.state.name}.json`);
+    const filePath = path.join(this.worldsDir, `${live.state.name}.json`);
     fs.writeFileSync(filePath, JSON.stringify(live.state), 'utf8');
     live.dirty = false;
     live.lastActiveAt = Date.now();
@@ -2691,13 +3109,8 @@ export class AuthoritativeWorldStore {
     const isTemporaryWorld = Boolean(
       live.state.isTemporary || isEphemeralTestWorldName(live.state.name)
     );
-    if (!isTemporaryWorld && isCloudSqlConfigured()) {
+    if (!isTemporaryWorld && this.isSqlSyncEnabled()) {
       void syncWorldSnapshotToSql(live.state);
-    }
-    if (!isTemporaryWorld) {
-      try {
-        adminDb.collection('worlds').doc(live.state.name).set(live.state, { merge: true }).catch(() => {});
-      } catch {}
     }
   }
 
@@ -2719,7 +3132,7 @@ export class AuthoritativeWorldStore {
     const cached = this.worldsSummaryCache.get();
     if (cached) return cached;
 
-    const files = fs.readdirSync(WORLDS_DIR).filter((f) => f.endsWith('.json'));
+    const files = fs.readdirSync(this.worldsDir).filter((f) => f.endsWith('.json'));
     const names = new Set<string>(['START', 'NEXUS', 'DWELLER', 'FISHING', 'STATION', 'TRADE', 'FARM']);
     for (const f of files) {
       const candidate = f.replace(/\.json$/, '');
@@ -2761,7 +3174,7 @@ export class AuthoritativeWorldStore {
       }
 
       // Unloaded world on disk: read lightweight summary without hydrating full LiveWorld into RAM
-      const filePath = path.join(WORLDS_DIR, `${name}.json`);
+      const filePath = path.join(this.worldsDir, `${name}.json`);
       if (fs.existsSync(filePath)) {
         const diskSummary = readWorldSummaryFromDisk(filePath, name);
         if (diskSummary) {
@@ -3701,6 +4114,10 @@ export class AuthoritativeWorldStore {
         const worldXpUpdate = this.awardWorldXp(live, account, 10 * engLevel);
 
         engine.isReady = false;
+        engine.status = 'idle';
+        engine.active = false;
+        engine.reservedPowerMilliUnits = 0;
+        engine.cycleStartedAtMs = undefined;
         engine.storedDrops = [];
         engine.lastHarvestMs = now;
         live.damage.delete(key);
@@ -3719,7 +4136,7 @@ export class AuthoritativeWorldStore {
           xpGained: xpGain,
           gemsGained: 0,
           worldXpUpdate,
-          notice: `Harvested ${totalBlocksDropped} blocks from ${eDef?.name ?? 'Generator'}${tokenEarned ? ' (+1 Core Token!)' : ''}! Next synthesis cycle started.`,
+          notice: `Harvested ${totalBlocksDropped} blocks from ${eDef?.name ?? 'Generator'}${tokenEarned ? ' (+1 Core Token!)' : ''}! Unit returned to IDLE.`,
         };
       }
       const atm = live.state.atmMachines?.[key];
@@ -3735,6 +4152,10 @@ export class AuthoritativeWorldStore {
         const worldXpUpdate = this.awardWorldXp(live, account, 8);
 
         atm.isReady = false;
+        atm.status = 'idle';
+        atm.active = false;
+        atm.reservedPowerMilliUnits = 0;
+        atm.cycleStartedAtMs = undefined;
         atm.storedGems = 0;
         atm.lastHarvestMs = now;
         atm.intervalMs = rollAtmIntervalMs();
@@ -3753,7 +4174,7 @@ export class AuthoritativeWorldStore {
           xpGained: 12,
           gemsGained: stored,
           worldXpUpdate,
-          notice: `Collected ${stored} Gems from ATM Machine${tokenEarned ? ' (+1 Core Token transferred to WorldCore!)' : ''}! Next payout cycle started.`,
+          notice: `Collected ${stored} Gems from ATM Machine${tokenEarned ? ' (+1 Core Token transferred to Homeworld Core!)' : ''}! ATM returned to IDLE.`,
         };
       }
       targetDef = getEffectiveItemDef(live.state.fg[idx], this.gameConfig);
@@ -3915,7 +4336,15 @@ export class AuthoritativeWorldStore {
         delete live.state.doorLinks[key];
       }
       if (live.state.matteragenEngines?.[key]) {
+        const brokenEng = live.state.matteragenEngines[key];
+        const hadUpgrades =
+          (brokenEng.cycleEfficiencyLevel ?? brokenEng.level ?? 1) > 1 ||
+          (brokenEng.energeticEfficiencyLevel ?? 1) > 1 ||
+          (brokenEng.resourcefulYieldLevel ?? 1) > 1;
         delete live.state.matteragenEngines[key];
+        if (hadUpgrades) {
+          notice = 'Matteragen broken — instance upgrades were reset and returned as a base Lv.1 unit.';
+        }
       }
       if (live.state.atmMachines?.[key]) {
         delete live.state.atmMachines[key];
@@ -3950,12 +4379,23 @@ export class AuthoritativeWorldStore {
         xpGained = 0;
         gemsGained = 0;
       } else if (!suppressDrops && targetDef?.drops) {
+        const homeworldFertilityBonusPct =
+          isCropBlock(prevFg) && isHomeworldV2(live.state)
+            ? getFertilityLevelSpec(live.state.fertilityLevel ?? 1).bonusHarvestYieldPct
+            : 0;
         for (const d of targetDef.drops) {
           const dropDef = getItemDef(d.itemId);
           if (dropDef?.category === 'seed' && !isFarmableSeed(d.itemId) && !isCropSeed(d.itemId)) continue;
           const effChance = isCropBlock(prevFg) ? d.chance : Math.min(1, d.chance * bonusMultiplier);
           if (Math.random() <= effChance) {
             let qty = d.minQty + Math.floor(Math.random() * (d.maxQty - d.minQty + 1));
+            if (
+              homeworldFertilityBonusPct > 0 &&
+              dropDef?.category !== 'seed' &&
+              Math.random() * 100 < homeworldFertilityBonusPct
+            ) {
+              qty += 1;
+            }
             if (!isCropBlock(prevFg) && isMineShaft && pickaxeBonusChance > 0 && Math.random() < pickaxeBonusChance) {
               qty += 1;
             }
@@ -4517,18 +4957,27 @@ export class AuthoritativeWorldStore {
         notice = 'Seed Pot placed! Plant any farmable seed inside it.';
       } else if (itemId >= ITEM_IDS.MATTERAGEN_BOTANICAL && itemId <= ITEM_IDS.MATTERAGEN_COSMIC) {
         live.state.matteragenEngines = live.state.matteragenEngines ?? {};
+        const instanceId = createMatteragenInstanceId(now);
         live.state.matteragenEngines[key] = {
           x: tx,
           y: ty,
           typeId: itemId,
+          instanceId,
           level: 1,
+          cycleEfficiencyLevel: 1,
+          energeticEfficiencyLevel: 1,
+          resourcefulYieldLevel: 1,
           placedAtMs: now,
           lastHarvestMs: now,
+          cycleDurationMs: getEffectiveMatteragenCycleMs(itemId, 1),
+          status: 'idle',
           isReady: false,
+          active: false,
+          reservedPowerMilliUnits: 0,
           storedDrops: [],
         };
         const engDef = getItemDef(itemId);
-        notice = `${engDef?.name ?? 'Matteragen Engine'} placed! Synthesis cycle started.`;
+        notice = `${engDef?.name ?? 'Matteragen Engine'} placed in IDLE standby! Open its management panel to activate and reserve power.`;
       } else if (itemId === ITEM_IDS.ATM_MACHINE) {
         live.state.atmMachines = live.state.atmMachines ?? {};
         live.state.atmMachines[key] = {
@@ -4538,10 +4987,13 @@ export class AuthoritativeWorldStore {
           placedAtMs: now,
           lastHarvestMs: now,
           intervalMs: rollAtmIntervalMs(),
+          status: 'idle',
           isReady: false,
+          active: false,
+          reservedPowerMilliUnits: 0,
           storedGems: 0,
         };
-        notice = 'ATM Machine placed! Synthesizing 5–125 Gems (30m–1.5h cycle).';
+        notice = 'ATM Machine placed in IDLE standby! Open it to activate (1.25 Power Units).';
       } else if (itemId === ITEM_IDS.SCENIC_MODULATOR) {
         notice = 'Scenic Modulator placed! Tap or Wrench it with a Shifter Orb to transform this world\'s scenery.';
       } else if (itemId === ITEM_IDS.DISPLAY_BLOCK) {
@@ -5161,18 +5613,37 @@ export class AuthoritativeWorldStore {
         }
       }
 
+      // Offline-safe live Water Reservoir replenishment tick for loaded Homeworlds
+      if (isHomeworldV2(live.state) && live.state.reservoir) {
+        const cap = getReservoirCapacitySpec(live.state.reservoir.capacityLevel);
+        if (live.state.reservoir.storedMl < cap.maxMl) {
+          const prevStored = live.state.reservoir.storedMl;
+          const syncedRes = syncReservoirState(live.state.reservoir, now);
+          if (syncedRes.storedMl !== prevStored) {
+            live.state.reservoir = syncedRes;
+            live.state.revision += 1;
+            live.dirty = true;
+          }
+        }
+      }
+
       tickMetallurgyMachines(live, wName, now, completedFurnaces, completedOreCrushers);
       if (live.state.matteragenEngines) {
         let enginesChanged = false;
         for (const engine of Object.values(live.state.matteragenEngines)) {
-          if (engine.active === false) continue; // Inactive state: paused
-          if (engine.isReady) continue; // Stops past a singular yield until claimed
-          const interval = getEffectiveMatteragenIntervalMs(engine.typeId, engine.level || 1);
-          if (now - (engine.lastHarvestMs || engine.placedAtMs || now) >= interval) {
+          if (getProviderStatus(engine) !== 'active') continue;
+          const cycleLv = getMatteragenCycleLevel(engine);
+          const yieldLv = getMatteragenYieldLevel(engine);
+          const interval = getEffectiveMatteragenCycleMs(engine.typeId, cycleLv);
+          const startedAt = engine.cycleStartedAtMs || engine.lastHarvestMs || engine.placedAtMs || now;
+          if (now - startedAt >= interval) {
             engine.isReady = true;
+            engine.status = 'ready';
+            engine.active = false;
+            engine.reservedPowerMilliUnits = 0; // Immediate Power release on completion
             const engineTier = getMatteragenTier(engine.typeId);
             const filterOverride = this.gameConfig.matteragenFilters?.[engineTier];
-            engine.storedDrops = rollMatteragenYield(engine.typeId, engine.level || 1, filterOverride);
+            engine.storedDrops = rollMatteragenYieldV2(engine.typeId, yieldLv, filterOverride);
             live.dirty = true;
             enginesChanged = true;
             completedEngines.push({ worldName: wName, tx: engine.x, ty: engine.y });
@@ -5185,11 +5656,14 @@ export class AuthoritativeWorldStore {
       if (live.state.atmMachines) {
         let atmsChanged = false;
         for (const atm of Object.values(live.state.atmMachines)) {
-          if (atm.active === false) continue; // Inactive state: standby
-          if (atm.isReady) continue; // Holds single payout until collected
+          if (getProviderStatus(atm) !== 'active') continue;
           const interval = atm.intervalMs || ATM_MIN_INTERVAL_MS;
-          if (now - (atm.lastHarvestMs || atm.placedAtMs || now) >= interval) {
+          const startedAt = atm.cycleStartedAtMs || atm.lastHarvestMs || atm.placedAtMs || now;
+          if (now - startedAt >= interval) {
             atm.isReady = true;
+            atm.status = 'ready';
+            atm.active = false;
+            atm.reservedPowerMilliUnits = 0; // Immediate 1.25 U Power release on completion
             atm.storedGems = rollAtmGems();
             live.dirty = true;
             atmsChanged = true;
@@ -5312,6 +5786,10 @@ export class AuthoritativeWorldStore {
     const worldXpUpdate = this.awardWorldXp(live, account, 10 * engLevel);
 
     engine.isReady = false;
+    engine.status = 'idle';
+    engine.active = false;
+    engine.reservedPowerMilliUnits = 0;
+    engine.cycleStartedAtMs = undefined;
     engine.storedDrops = [];
     engine.lastHarvestMs = now;
     live.state.revision += 1;
@@ -5319,7 +5797,7 @@ export class AuthoritativeWorldStore {
     this.saveWorld(live);
     this.savePlayer(account);
     const eDef = getItemDef(engine.typeId);
-    const notice = `Claimed ${totalClaimed} blocks & +${gemBonus} Gems from ${eDef?.name ?? 'Engine'}${tokenEarned ? ' (+1 Core Token!)' : ''}!`;
+    const notice = `Claimed ${totalClaimed} blocks & +${gemBonus} Gems from ${eDef?.name ?? 'Engine'}${tokenEarned ? ' (+1 Core Token!)' : ''}! Unit returned to IDLE.`;
     return { ok: true, notice, worldXpUpdate };
   }
 
@@ -5551,39 +6029,58 @@ export class AuthoritativeWorldStore {
   ): { ok: true; level: number; coreTokens: number; notice: string } | { ok: false; message: string } {
     const live = this.worlds.get(worldName);
     if (!live) return { ok: false, message: 'World not found.' };
-    const key = `${tx},${ty}`;
-    const engine = live.state.matteragenEngines?.[key];
-    if (!engine) return { ok: false, message: 'Matteragen Engine not found.' };
-    if (
-      live.state.worldLock &&
-      live.state.worldLock.ownerId !== account.id &&
-      !live.state.worldLock.editors.includes(account.id) &&
-      account.role !== 'admin'
-    ) {
-      return { ok: false, message: 'Only the world owner can upgrade engines.' };
-    }
-    if (engine.level >= 5) {
-      return { ok: false, message: 'Engine is already at maximum Level 5.' };
-    }
-    const cost = MATTERAGEN_UPGRADE_COSTS[engine.level] ?? 6;
-    const availableTokens = Math.max(0, Math.floor(Number(live.state.coreTokens ?? 0)));
-    if (availableTokens < cost) {
-      return {
-        ok: false,
-        message: `Upgrading to Level ${engine.level + 1} requires ${cost} Core Tokens from WorldCore Storage. (World has ${availableTokens} Core Tokens)`,
-      };
-    }
-    live.state.coreTokens = availableTokens - cost;
-    engine.level += 1;
-    live.state.revision += 1;
-    live.dirty = true;
-    this.saveWorld(live);
-    return {
-      ok: true,
-      level: engine.level,
-      coreTokens: live.state.coreTokens,
-      notice: `Upgraded to Level ${engine.level} (-5% cycle time) using ${cost} Core Tokens!`,
-    };
+    const res = upgradeMatteragenTrackService(this.serviceCtx, live, account, tx, ty, 'cycle');
+    if (!res.ok) return res;
+    return { ok: true, level: res.level, coreTokens: res.coreTokens, notice: res.notice };
+  }
+
+  upgradeMatteragenTrack(
+    account: PlayerAccount,
+    worldName: string,
+    tx: number,
+    ty: number,
+    track: MatteragenUpgradeTrack
+  ):
+    | { ok: true; coreTokens: number; level: number; track: MatteragenUpgradeTrack; notice: string }
+    | { ok: false; message: string } {
+    const live = this.worlds.get(worldName);
+    if (!live) return { ok: false, message: 'World not found.' };
+    return upgradeMatteragenTrackService(this.serviceCtx, live, account, tx, ty, track);
+  }
+
+  relocateMatteragen(
+    account: PlayerAccount,
+    worldName: string,
+    tx: number,
+    ty: number,
+    targetTx: number,
+    targetTy: number
+  ):
+    | { ok: true; fromTx: number; fromTy: number; toTx: number; toTy: number; notice: string }
+    | { ok: false; message: string } {
+    const live = this.worlds.get(worldName);
+    if (!live) return { ok: false, message: 'World not found.' };
+    return relocateMatteragenService(this.serviceCtx, live, account, tx, ty, targetTx, targetTy);
+  }
+
+  upgradeHomeworldTrack(
+    account: PlayerAccount,
+    worldName: string,
+    track: 'world_size' | 'fertility' | 'power_capacity'
+  ): { ok: true; resized: boolean; notice: string } | { ok: false; message: string } {
+    const live = this.worlds.get(worldName);
+    if (!live) return { ok: false, message: 'World not found.' };
+    return upgradeHomeworldTrackService(this.serviceCtx, live, account, track);
+  }
+
+  upgradeReservoir(
+    account: PlayerAccount,
+    worldName: string,
+    subtrack: 'capacity' | 'replenish'
+  ): { ok: true; notice: string } | { ok: false; message: string } {
+    const live = this.worlds.get(worldName);
+    if (!live) return { ok: false, message: 'World not found.' };
+    return upgradeReservoirService(this.serviceCtx, live, account, subtrack, Date.now());
   }
 
   handleConfigureDoor(
@@ -5973,50 +6470,7 @@ export class AuthoritativeWorldStore {
     ty: number,
     active: boolean
   ): { ok: true; notice: string } | { ok: false; message: string } {
-    if (
-      live.state.worldLock &&
-      live.state.worldLock.ownerId !== account.id &&
-      !live.state.worldLock.editors.includes(account.id) &&
-      account.role !== 'admin'
-    ) {
-      return { ok: false, message: 'Only the world owner or editors can toggle generator power.' };
-    }
-    const key = `${tx},${ty}`;
-    const now = Date.now();
-    if (kind === 'atm') {
-      const atm = live.state.atmMachines?.[key];
-      if (!atm) return { ok: false, message: 'ATM Machine not found.' };
-      atm.active = Boolean(active);
-      if (atm.active && !atm.isReady) {
-        atm.lastHarvestMs = now;
-      }
-      live.state.revision += 1;
-      live.dirty = true;
-      this.saveWorld(live);
-      return {
-        ok: true,
-        notice: atm.active
-          ? 'ATM Machine powered ON (minting cycle active).'
-          : 'ATM Machine switched to INACTIVE standby.',
-      };
-    }
-
-    const engine = live.state.matteragenEngines?.[key];
-    if (!engine) return { ok: false, message: 'Matteragen Engine not found.' };
-    engine.active = Boolean(active);
-    if (engine.active && !engine.isReady) {
-      engine.lastHarvestMs = now;
-    }
-    live.state.revision += 1;
-    live.dirty = true;
-    this.saveWorld(live);
-    const eDef = getItemDef(engine.typeId);
-    return {
-      ok: true,
-      notice: engine.active
-        ? `${eDef?.name ?? 'Matteragen Engine'} powered ON (synthesis beaming active).`
-        : `${eDef?.name ?? 'Matteragen Engine'} switched to INACTIVE standby.`,
-    };
+    return toggleProviderActiveService(this.serviceCtx, live, account, kind, tx, ty, active, Date.now());
   }
 
   handleRiftAction(

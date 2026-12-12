@@ -356,6 +356,7 @@ function spriteSheetOptimizeAndCachePlugin(): Plugin {
 
 export default defineConfig(() => {
   return {
+    base: './',
     cacheDir: 'node_modules/.vite',
     plugins: [react(), tailwindcss(), spriteSheetOptimizeAndCachePlugin()],
     resolve: {
@@ -373,9 +374,7 @@ export default defineConfig(() => {
         'react/jsx-runtime',
         'react/jsx-dev-runtime',
         'lucide-react',
-        'firebase/app',
-        'firebase/auth',
-        'firebase/firestore',
+        '@supabase/supabase-js',
       ],
     },
     build: {
