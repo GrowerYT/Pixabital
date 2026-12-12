@@ -1,0 +1,481 @@
+{
+  "entities": {
+    "UserPublicProfile": {
+      "title": "UserPublicProfile",
+      "description": "Non-PII public explorer profile visible to other players.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "playerName": {
+          "type": "string",
+          "description": "Public display username.",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "level": {
+          "type": "integer",
+          "description": "Current explorer XP level."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["player", "admin"],
+          "description": "Player privilege role."
+        },
+        "currentWorld": {
+          "type": "string",
+          "description": "Name of world currently occupied or empty string.",
+          "maxLength": 32
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last profile sync."
+        }
+      },
+      "required": ["uid", "playerName", "level", "role", "currentWorld", "updatedAt"]
+    },
+    "UserPrivateAccount": {
+      "title": "UserPrivateAccount",
+      "description": "PII-isolated private player account progression, inventory, and wallet.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Player email address.",
+          "maxLength": 160
+        },
+        "gems": {
+          "type": "integer",
+          "description": "Gem currency balance."
+        },
+        "xp": {
+          "type": "integer",
+          "description": "Current level XP."
+        },
+        "level": {
+          "type": "integer",
+          "description": "Current explorer level."
+        },
+        "favoriteWorlds": {
+          "type": "array",
+          "description": "Starred world names."
+        },
+        "recentWorlds": {
+          "type": "array",
+          "description": "Recently visited world names."
+        },
+        "inventory": {
+          "type": "array",
+          "description": "Inventory item stacks."
+        },
+        "equipped": {
+          "type": "object",
+          "description": "Equipped cosmetic wearables."
+        },
+        "stats": {
+          "type": "object",
+          "description": "Player lifetime statistics."
+        },
+        "unclaimedWl": {
+          "type": "integer",
+          "description": "World Locks earned on Global Exchange waiting in Claim Vault."
+        },
+        "activeBuffs": {
+          "type": "array",
+          "description": "Active timed culinary buff records."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last save."
+        }
+      },
+      "required": [
+        "uid",
+        "email",
+        "gems",
+        "xp",
+        "level",
+        "favoriteWorlds",
+        "recentWorlds",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WorldSnapshot": {
+      "title": "WorldSnapshot",
+      "description": "Persistent 100x60 sandbox world tilemap and ownership state.",
+      "type": "object",
+      "properties": {
+        "worldId": {
+          "type": "string",
+          "description": "Uppercase normalized world identifier.",
+          "minLength": 1,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "description": "World display name.",
+          "minLength": 1,
+          "maxLength": 24
+        },
+        "ownerUid": {
+          "type": "string",
+          "description": "Firebase UID of the World Lock owner if claimed.",
+          "maxLength": 128
+        },
+        "ownerName": {
+          "type": "string",
+          "description": "Display name of world owner if claimed.",
+          "maxLength": 32
+        },
+        "revision": {
+          "type": "integer",
+          "description": "Monotonic world revision counter."
+        },
+        "spawnX": {
+          "type": "integer",
+          "description": "Spawn portal tile X."
+        },
+        "spawnY": {
+          "type": "integer",
+          "description": "Spawn portal tile Y."
+        },
+        "fgRle": {
+          "type": "string",
+          "description": "Run-length encoded foreground tile grid.",
+          "maxLength": 120000
+        },
+        "bgRle": {
+          "type": "string",
+          "description": "Run-length encoded background tile grid.",
+          "maxLength": 120000
+        },
+        "fluidTypeRle": {
+          "type": "string",
+          "description": "Run-length encoded fluid type grid (0=air, 1=water, 2=acid).",
+          "maxLength": 120000
+        },
+        "fluidLevelRle": {
+          "type": "string",
+          "description": "Run-length encoded fluid depth grid (0..4).",
+          "maxLength": 120000
+        },
+        "publicAccess": {
+          "type": "boolean",
+          "description": "Whether public visitors may enter this world."
+        },
+        "updatedByUid": {
+          "type": "string",
+          "description": "UID of last writer.",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": [
+        "worldId",
+        "name",
+        "revision",
+        "spawnX",
+        "spawnY",
+        "fgRle",
+        "bgRle",
+        "publicAccess",
+        "updatedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WorldPresence": {
+      "title": "WorldPresence",
+      "description": "Real-time player presence heartbeat inside a specific world.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "playerName": {
+          "type": "string",
+          "description": "Explorer display name.",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "worldName": {
+          "type": "string",
+          "description": "World ID currently occupied.",
+          "minLength": 1,
+          "maxLength": 24
+        },
+        "x": {
+          "type": "number",
+          "description": "Player pixel X position."
+        },
+        "y": {
+          "type": "number",
+          "description": "Player pixel Y position."
+        },
+        "level": {
+          "type": "integer",
+          "description": "Player XP level."
+        },
+        "online": {
+          "type": "boolean",
+          "description": "Whether the player is actively connected."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last presence ping."
+        }
+      },
+      "required": ["uid", "playerName", "worldName", "x", "y", "level", "online", "updatedAt"]
+    },
+    "AdminRole": {
+      "title": "AdminRole",
+      "description": "Server-managed administrator role assignment.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of admin."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Admin email."
+        }
+      },
+      "required": ["uid", "email"]
+    },
+    "FishingLeaderboardEntry": {
+      "title": "FishingLeaderboardEntry",
+      "description": "Public PII-free fishing leaderboard entry ranked by Fisher Score (Fp) and total fish caught.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Player account or Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "playerName": {
+          "type": "string",
+          "description": "Public display username.",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "fishingScore": {
+          "type": "number",
+          "description": "Cumulative Fisher Score (Fp) earned from landed fish."
+        },
+        "fishCaught": {
+          "type": "integer",
+          "description": "Total number of fish successfully caught."
+        },
+        "publicVisible": {
+          "type": "boolean",
+          "description": "Marks entry as publicly queryable on the global fishing leaderboard."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last leaderboard update."
+        }
+      },
+      "required": ["uid", "playerName", "fishingScore", "fishCaught", "publicVisible", "updatedAt"]
+    },
+    "GameAnnouncement": {
+      "title": "GameAnnouncement",
+      "description": "Durable server announcement stored by admins in the Announcement Studio.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Announcement unique identifier.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "description": "Headline displayed in the News Feed.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "subtitle": {
+          "type": "string",
+          "description": "Optional subheadline.",
+          "maxLength": 140
+        },
+        "category": {
+          "type": "string",
+          "enum": ["promo", "update", "event", "patch", "alert"],
+          "description": "Announcement category."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["published", "draft"],
+          "description": "Publication workflow status."
+        },
+        "publicVisible": {
+          "type": "boolean",
+          "description": "True when published and readable by players."
+        },
+        "pinned": {
+          "type": "boolean",
+          "description": "Whether pinned at the top of the feed."
+        },
+        "frontPageFeatured": {
+          "type": "boolean",
+          "description": "Whether assigned as the Play & Explore Front-Page Banner."
+        },
+        "sortOrder": {
+          "type": "integer",
+          "description": "Manual feed ordering index."
+        },
+        "expiresAt": {
+          "type": "integer",
+          "description": "Optional epoch ms expiration timestamp or null."
+        },
+        "bannerPreset": {
+          "type": "string",
+          "enum": ["cosmic_update", "gem_promo", "nexus_event", "fiscore_deep", "custom_url", "none"],
+          "description": "Artwork banner preset."
+        },
+        "bannerImageUrl": {
+          "type": "string",
+          "description": "Optional custom banner URL or compressed image data URI.",
+          "maxLength": 450000
+        },
+        "bannerCaption": {
+          "type": "string",
+          "description": "Optional banner caption.",
+          "maxLength": 80
+        },
+        "body": {
+          "type": "string",
+          "description": "Rich formatted announcement body text.",
+          "minLength": 1,
+          "maxLength": 2400
+        },
+        "ctaLabel": {
+          "type": "string",
+          "description": "Optional call-to-action button label.",
+          "maxLength": 36
+        },
+        "ctaWorldName": {
+          "type": "string",
+          "description": "Optional world warp target name.",
+          "maxLength": 24
+        },
+        "accent": {
+          "type": "string",
+          "enum": ["cyan", "gold", "emerald", "purple", "ruby"],
+          "description": "Theme accent color."
+        },
+        "authorName": {
+          "type": "string",
+          "description": "Admin author display name.",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "createdAtMs": {
+          "type": "integer",
+          "description": "Creation epoch ms."
+        },
+        "updatedAtMs": {
+          "type": "integer",
+          "description": "Last edit epoch ms."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Firestore server timestamp of creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Firestore server timestamp of last update."
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "category",
+        "status",
+        "publicVisible",
+        "pinned",
+        "sortOrder",
+        "bannerPreset",
+        "body",
+        "accent",
+        "authorName",
+        "createdAtMs",
+        "updatedAtMs",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/public/{docId}": {
+      "schema": { "$ref": "#/entities/UserPublicProfile" },
+      "description": "Public non-PII explorer profile document ('profile')."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateAccount" },
+      "description": "Private PII-isolated account record ('account')."
+    },
+    "/worlds/{worldId}": {
+      "schema": { "$ref": "#/entities/WorldSnapshot" },
+      "description": "Persistent world tilemap and ownership state."
+    },
+    "/worlds/{worldId}/presence/{userId}": {
+      "schema": { "$ref": "#/entities/WorldPresence" },
+      "description": "Live multiplayer presence per active player in a world."
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminRole" },
+      "description": "Trusted administrator lookup collection."
+    },
+    "/fishing_leaderboard/{playerId}": {
+      "schema": { "$ref": "#/entities/FishingLeaderboardEntry" },
+      "description": "Public PII-free global fishing leaderboard ranked by Fisher Score (Fp)."
+    },
+    "/announcements/{announcementId}": {
+      "schema": { "$ref": "#/entities/GameAnnouncement" },
+      "description": "Durable server announcements authored by admins in the Announcement Studio."
+    }
+  }
+}
